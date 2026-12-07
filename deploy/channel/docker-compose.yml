@@ -13,13 +13,21 @@
 # ajustar via .env antes do primeiro deploy caso a checagem de portas do
 # host acuse conflito.
 #
-# Nome do projeto fixo: é o que já valia pelo nome do diretório
-# (deploy/channel → "channel"), e os volumes existentes se chamam
-# channel_ffcom_channel_db e channel_ffcom_channel_attachments. Mudar o nome
-# do projeto (ou das chaves em `volumes:`) faria o compose criar volumes
-# novos e vazios: banco e anexos "sumiriam". Os workflows também passam
-# `-p channel`.
-name: channel
+# Nome de projeto próprio (ffcom-channel), em vez de "channel", que era o nome
+# da pasta e é genérico demais: dois produtos do mesmo host com pasta de mesmo
+# nome dividem o projeto e o --remove-orphans de um deploy apaga o container
+# do outro (aconteceu com o site, ver deploy/site/docker-compose.yml). O
+# workflow de imagem também passa `-p ffcom-channel`.
+#
+# Os volumes existentes têm o prefixo do projeto antigo: channel_ffcom_channel_db,
+# channel_ffcom_channel_attachments e channel_ffcom_channel_runtime. Ficam
+# fixados pelo nome real e como `external`: o compose não depende do nome do
+# projeto (mudá-lo não cria volumes novos e vazios) e, se o volume não existir,
+# falha em vez de criar um vazio no lugar do banco. Numa máquina nova, crie-os
+# antes com `docker volume create`. Este arquivo é só da implantação oficial;
+# quem hospeda o próprio servidor usa server-channel/docker-compose.yml, que
+# não muda. A troca do projeto em produção é manual: docs/runbook-troca-projeto-compose.md.
+name: ffcom-channel
 
 services:
   db:
@@ -175,10 +183,18 @@ services:
 
 volumes:
   ffcom_channel_db:
+    external: true
+    name: channel_ffcom_channel_db
   ffcom_channel_attachments:
+    external: true
+    name: channel_ffcom_channel_attachments
   ffcom_channel_runtime:
+    external: true
+    name: channel_ffcom_channel_runtime
 
 networks:
+  # Só o app e o banco usam esta rede, e os dois são recriados juntos: pode
+  # mudar de nome (channel_internal -> ffcom-channel_internal) sem perda.
   internal:
   a3s-services:
     external: true

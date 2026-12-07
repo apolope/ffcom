@@ -37,3 +37,7 @@ vendor/
 Thumbs.db
 .vscode/
 .idea/
+
+# Worktrees de tarefa e material de trabalho sem git (dentro do projeto)
+.worktrees/
+.artefatos/

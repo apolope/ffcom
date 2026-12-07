@@ -3,6 +3,14 @@
 # tem um docker-compose.yml de referência próprio hoje (build web/PWA ainda
 # é TODO) — este arquivo é só para esta implantação de teste, via NPM/rede
 # overlay a3s-services.
+#
+# Nome de projeto próprio. Sem `name:` o compose usa o nome da pasta
+# ("client"), genérico demais: dois produtos do mesmo host com pasta de mesmo
+# nome dividem o projeto e o --remove-orphans de um deploy apaga o container
+# do outro (aconteceu com o site, ver deploy/site/docker-compose.yml). Sem
+# volume: a troca não mexe em dados. Troca em produção: docs/runbook-troca-projeto-compose.md.
+name: ffcom-client
+
 services:
   app:
     image: ghcr.io/apolope/ffcom-client:${IMAGE_TAG}
