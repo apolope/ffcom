@@ -2,6 +2,11 @@
 # SVRUBS24IPS0101, no mesmo molde de deploy/client: container na rede
 # overlay a3s-services, exposto pelo NPM em ffcom.a3sitsolutions.com.br e
 # www.ffcom.a3sitsolutions.com.br (o nginx do container redireciona www).
+# Nome de projeto próprio. Sem ele o compose usa o nome da pasta ("site"), o
+# mesmo do site do NoAr, e o --remove-orphans de um deploy apaga o container do
+# outro (aconteceu em 14/11 e 04/12/2026).
+name: ffcom-site
+
 services:
   site:
     image: ghcr.io/apolope/ffcom-site:${IMAGE_TAG}
