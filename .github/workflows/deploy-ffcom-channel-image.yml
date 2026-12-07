@@ -195,10 +195,12 @@ jobs:
     runs-on: [self-hosted, a3s-network]
     env:
       IMAGE_TAG: ${{ needs.build-push.outputs.runtime }}
-      # Projeto compose fixo (também em `name:` no compose). Os volumes
-      # existentes são <projeto>_<chave>; ver o comentário no topo de
+      # Projeto compose fixo (também em `name:` no compose). Os volumes são
+      # `external` no compose, com o prefixo do projeto antigo (channel_...),
+      # e não dependem de PROJECT; ver o comentário no topo de
       # deploy/channel/docker-compose.yml.
-      PROJECT: channel
+      PROJECT: ffcom-channel
+      VOLUME_PREFIX: channel
       CONTAINER: ffcom-channel-app
     steps:
       - uses: actions/checkout@v7
@@ -220,10 +222,10 @@ jobs:
         working-directory: deploy/channel
         run: |
           set -euo pipefail
-          ATTACH="${PROJECT}_ffcom_channel_attachments"
-          DB="${PROJECT}_ffcom_channel_db"
+          ATTACH="${VOLUME_PREFIX}_ffcom_channel_attachments"
+          DB="${VOLUME_PREFIX}_ffcom_channel_db"
           RESOLVED="$(docker compose -p "$PROJECT" -f docker-compose.yml --env-file .env config)"
-          for vol in "$ATTACH" "$DB" "${PROJECT}_ffcom_channel_runtime"; do
+          for vol in "$ATTACH" "$DB" "${VOLUME_PREFIX}_ffcom_channel_runtime"; do
             if ! grep -q "name: ${vol}$" <<< "$RESOLVED"; then
               echo "::error::o compose não resolve o volume $vol; confira name:/volumes: em deploy/channel/docker-compose.yml"
               exit 1

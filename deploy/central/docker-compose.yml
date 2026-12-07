@@ -5,6 +5,21 @@
 # em .github/workflows/deploy-ffcom-central.yml) e a rede overlay
 # a3s-services (ver D:\Dev\a3s-network, docs/services/docker-swarm-cluster.md)
 # para o Nginx Proxy Manager alcançar o container por nome.
+#
+# Nome de projeto próprio. Sem `name:` o compose usa o nome da pasta
+# ("central"), genérico demais: dois produtos do mesmo host com pasta de mesmo
+# nome dividem o projeto e o --remove-orphans de um deploy apaga o container
+# do outro (aconteceu com o site, ver deploy/site/docker-compose.yml).
+#
+# Os volumes já existem com o prefixo do projeto antigo (central_...). Ficam
+# fixados pelo nome real e como `external`: o compose não depende do nome do
+# projeto e, se o volume não existir, falha em vez de criar um vazio no lugar
+# do banco. Numa máquina nova, crie-os antes com `docker volume create`.
+# Este arquivo é só da implantação oficial; quem hospeda o próprio servidor usa
+# server-central/docker-compose.yml, que não muda. A troca do projeto em
+# produção é manual: docs/runbook-troca-projeto-compose.md.
+name: ffcom-central
+
 services:
   db:
     # Fixado na versão em produção; atualizar de propósito, em janela própria.
@@ -107,9 +122,15 @@ services:
 
 volumes:
   ffcom_central_db:
+    external: true
+    name: central_ffcom_central_db
   ffcom_central_avatars:
+    external: true
+    name: central_ffcom_central_avatars
 
 networks:
+  # Só o app e o banco usam esta rede, e os dois são recriados juntos: pode
+  # mudar de nome (central_internal -> ffcom-central_internal) sem perda.
   internal:
   a3s-services:
     external: true
