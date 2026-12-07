@@ -43,7 +43,7 @@ Os composes de `deploy/` não tinham `name:` (o do canal tinha, mas `channel`). 
 
 ## Ordem entre merge e troca: merge primeiro
 
-1. **Merge do PR na `main`.** Não dispara deploy: todos os workflows de deploy rodam só por tag (`central-v*`, `channel-image-v*`, `channel-v*`, `client-v*`, `site-v*`) ou `workflow_dispatch`; o `ci.yml` só roda testes.
+1. **Merge do PR na `main`, já dentro da janela da troca.** Até a troca terminar, qualquer deploy de central, client ou imagem do canal falha (ver abaixo), então o PR fica aberto até lá. O merge não dispara deploy: todos os workflows de deploy rodam só por tag (`central-v*`, `channel-image-v*`, `channel-v*`, `client-v*`, `site-v*`) ou `workflow_dispatch`; o `ci.yml` só roda testes.
 2. **Troca manual**, usando o compose da `main` já mesclada.
 3. Daí em diante, os deploys normais por tag já usam o projeto novo.
 
@@ -84,8 +84,16 @@ git clone --depth 1 https://github.com/apolope/ffcom.git ~/ffcom-troca
 cd ~/ffcom-troca && git log -1 --oneline
 grep -n '^name:' deploy/{client,central,channel}/docker-compose.yml   # os três ffcom-*
 
-# 5. Os .env reais (não imprimir) e as imagens já existem localmente
+# 5. Os .env reais (não imprimir) e as imagens em uso, que precisam existir localmente
+#    (o `up` usa --pull never). Qualquer FALTA: pare aqui, antes de derrubar algo.
 ls -l /opt/ffcom/envs/ffcom-central.env /opt/ffcom/envs/ffcom-channel.env
+for c in ffcom-client ffcom-central-app ffcom-central-db ffcom-channel-app ffcom-channel-db ffcom-livekit; do
+  i=$(docker inspect "$c" -f '{{.Config.Image}}')
+  docker image inspect "$i" >/dev/null 2>&1 && echo "ok $c" || echo "FALTA $c: $i"
+done
+
+# 6. Carga do host: com disco saturado (coluna wa alta) os tempos abaixo não valem; espere
+vmstat 1 5
 ```
 
 Funções usadas abaixo (cole no shell):
@@ -162,8 +170,9 @@ Restauração de teste, em um Postgres descartável sem rede (confirma que o dum
 
 ```bash
 docker run -d --name ffcom-restore-teste --network none --tmpfs /var/lib/postgresql/data \
-  -e POSTGRES_PASSWORD=teste postgres:17.11-alpine
-until docker exec ffcom-restore-teste pg_isready -U postgres -q; do sleep 1; done
+  -e POSTGRES_PASSWORD=teste "$(docker inspect ffcom-central-db -f '{{.Config.Image}}')"
+# -h 127.0.0.1: durante o initdb o Postgres temporário só atende no socket e ainda vai reiniciar
+until docker exec ffcom-restore-teste pg_isready -h 127.0.0.1 -U postgres -q; do sleep 1; done
 docker exec ffcom-restore-teste createdb -U postgres teste
 sudo cat $B/ffcom_central-pre-troca-$TS.dump | docker exec -i ffcom-restore-teste \
   pg_restore -U postgres -d teste --no-owner --no-privileges
@@ -171,7 +180,7 @@ contar ffcom-restore-teste teste postgres | diff - /tmp/central-antes.txt && ech
 docker rm -f ffcom-restore-teste
 ```
 
-Só siga se as contagens baterem com as de `/tmp/*-antes.txt`.
+Só siga se as contagens baterem com as de `/tmp/*-antes.txt`. Com gente usando o app, uma diferença de poucas linhas pode ser só escrita entre o dump e a contagem: refaça os dois em sequência e compare de novo. As etapas abaixo refazem a contagem com o app já parado, e é essa que vale para conferir a troca.
 
 ## Etapa 1: client (menor risco: sem volume, estático)
 
@@ -206,6 +215,7 @@ IMAGE_TAG=$IMG_TAG docker compose -f docker-compose.yml --env-file $ENVF config 
 
 # 1) app antes (para de gravar), depois o banco
 aposentar ffcom-central-app 30
+contar ffcom-central-db ffcom_central > /tmp/central-antes.txt   # sem escrita em andamento
 aposentar ffcom-central-db 30
 
 # 2) sobe o projeto novo com a MESMA imagem e o MESMO .env (sem pull)
@@ -255,6 +265,7 @@ IMAGE_TAG=$IMG_TAG docker compose -f docker-compose.yml --env-file $ENVF config 
 
 # ordem de parada: app (até 40 s de shutdown gracioso), livekit, banco
 aposentar ffcom-channel-app 45
+contar ffcom-channel-db ffcom_channel > /tmp/channel-antes.txt   # sem escrita em andamento
 aposentar ffcom-livekit 10
 aposentar ffcom-channel-db 30
 
@@ -287,6 +298,10 @@ docker start ffcom-channel-db      # espere healthy
 docker start ffcom-livekit
 docker start ffcom-channel-app
 ```
+
+## Se a troca for desfeita
+
+Com a volta feita e o PR ainda na `main`, o próximo deploy do componente falha por conflito de nome. Reverta o commit do PR antes de publicar qualquer tag. Se só parte dos componentes voltou, reverta só os arquivos deles.
 
 ## Depois da troca
 
