@@ -5,10 +5,12 @@ on:
     branches: ['**']
   pull_request:
 
+# Pull request roda em runner hospedado do GitHub; push continua no runner
+# próprio.
 jobs:
   test-central:
     name: server-central (vet + test)
-    runs-on: [self-hosted, a3s-network]
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || fromJSON('["self-hosted", "a3s-network"]') }}
     # Postgres descartável para os testes de integração (openTestStore): o
     # runner cria o container antes dos passos e o remove no fim, mesmo se o
     # job falhar ou for cancelado. Porta do host aleatória, porque os três
@@ -49,7 +51,7 @@ jobs:
 
   test-channel:
     name: server-channel (vet + test)
-    runs-on: [self-hosted, a3s-network]
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || fromJSON('["self-hosted", "a3s-network"]') }}
     # Postgres descartável para os testes de integração (openTestStore): o
     # runner cria o container antes dos passos e o remove no fim, mesmo se o
     # job falhar ou for cancelado. Porta do host aleatória, porque os três
@@ -91,7 +93,7 @@ jobs:
 
   lint-build-client:
     name: client (lint + build)
-    runs-on: [self-hosted, a3s-network]
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || fromJSON('["self-hosted", "a3s-network"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
