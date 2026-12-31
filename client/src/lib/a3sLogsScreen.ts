@@ -18,9 +18,10 @@ const PAGINAS = new Set(['/', '/index.html', '/auth/callback', '/auth/desktop', 
 
 // Trechos fixos das rotas das APIs; o resto é id, código de convite etc.
 const TRECHOS = new Set([
-  'api', 'accept', 'accounts', 'avatar', 'bans', 'categories', 'channels', 'devices', 'display-name', 'dms',
-  'e2e-key-backup', 'friends', 'grants', 'invites', 'join', 'lookup', 'me', 'members', 'messages', 'mutes', 'order',
-  'overwrites', 'participants', 'presence', 'profile-name', 'push', 'redeem', 'requests', 'roles', 'servers', 'status',
+  'api', 'accept', 'accounts', 'attachments', 'avatar', 'avatars', 'ban', 'bans', 'categories', 'channels', 'devices', 'display-name', 'dms',
+  'e2e-key-backup', 'friends', 'grants', 'invites', 'join', 'kick', 'lookup', 'me', 'members', 'messages', 'move',
+  'mutes', 'order',
+  'overwrites', 'participants', 'presence', 'profile-name', 'push', 'push-grant', 'redeem', 'requests', 'roles', 'servers', 'status',
   'threads', 'token', 'voice', 'ws',
 ])
 const METODOS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])
@@ -80,10 +81,10 @@ function iniciar(janela: Window & typeof globalThis, opcoes: OpcoesTela): Opcoes
     beacon: (url, corpo) => janela.navigator.sendBeacon(url, new Blob([corpo], { type: 'text/plain' })),
   })
 
-  // Só os arquivos do bundle: /assets/*.js e o service worker.
+  // Só os arquivos do bundle, com o hash que o Vite põe no nome.
   const arquivo: NomeDoArquivo = (local) => {
     if (!local.startsWith(`${origem}/`)) return undefined
-    return /^\/(?:assets\/)?([\w.-]{1,80}\.m?js)$/.exec(local.slice(origem.length))?.[1]
+    return /^\/assets\/([\w.-]{1,70}-[\w-]{8}\.js)$/.exec(local.slice(origem.length))?.[1]
   }
   const descricao = (valor: unknown, tipo: string): Descricao =>
     descrever(valor, { tipo, arquivo, codigoConhecido })

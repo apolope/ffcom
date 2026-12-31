@@ -46,6 +46,10 @@ const CODIGOS_NODE = new Set([
   'EACCES', 'EADDRINUSE', 'EAGAIN', 'EBUSY', 'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EEXIST', 'EHOSTUNREACH',
   'EINVAL', 'EIO', 'EISDIR', 'EMFILE', 'ENETUNREACH', 'ENOENT', 'ENOMEM', 'ENOSPC', 'ENOTDIR', 'ENOTFOUND', 'EPERM',
   'EPIPE', 'EROFS', 'ETIMEDOUT',
+  // Conjunto fixo, e não /^ERR_/: o code de um ApiError é texto de servidor.
+  'ERR_ABORTED', 'ERR_FAILED', 'ERR_INVALID_ARG_TYPE', 'ERR_INVALID_ARG_VALUE', 'ERR_INVALID_STATE', 'ERR_INVALID_URL',
+  'ERR_IPC_CHANNEL_CLOSED', 'ERR_MODULE_NOT_FOUND', 'ERR_OUT_OF_RANGE', 'ERR_STREAM_DESTROYED',
+  'ERR_STREAM_PREMATURE_CLOSE', 'ERR_STREAM_WRITE_AFTER_END', 'ERR_UNHANDLED_REJECTION',
 ])
 
 // Leitura que nunca lança: um getter de erro pode lançar.
@@ -86,20 +90,23 @@ function quadro(linha: string, arquivo: NomeDoArquivo): string | undefined {
 export function quadros(erro: unknown, arquivo: NomeDoArquivo, maximo = 8): string[] {
   const stack = ler(erro, 'stack')
   if (typeof stack !== 'string') return []
-  const nome = ler(erro, 'name')
   const mensagem = ler(erro, 'message')
-  if (typeof nome === 'string' && nome.includes('\n')) return []
   let resto = stack.slice(0, 20_000)
-  if (typeof mensagem === 'string' && mensagem !== '') {
-    const inicio = resto.indexOf(mensagem)
-    if (inicio >= 0) resto = resto.slice(inicio + mensagem.length)
+  // No formato do Firefox e do Safari não há cabeçalho.
+  if (/^ {2,}at /m.test(resto)) {
+    const nome = ler(erro, 'name')
+    if (typeof mensagem !== 'string' || (typeof nome === 'string' && nome.includes('\n'))) return []
+    const inicio = mensagem === '' ? -1 : resto.indexOf(`${mensagem}\n    at `)
+    if (inicio >= 0) resto = resto.slice(inicio + mensagem.length + 1)
     else {
-      // message montada depois do stack (ApiError, LocalizedError): o
-      // cabeçalho é só a classe. No formato do Firefox não há cabeçalho.
-      const primeira = resto.split('\n', 1)[0]
-      if (/^[A-Za-z]*(?:Error|Exception)$/.test(primeira)) resto = resto.slice(primeira.length)
-      else if (/^ {2,}at /m.test(resto)) return []
+      // Sem message, ou montada depois do stack (ApiError, LocalizedError): só
+      // vale se o cabeçalho for apenas a classe.
+      const [primeira] = resto.split('\n', 1)
+      if (!/^[A-Za-z]*(?:Error|Exception)$/.test(primeira)) return []
+      resto = resto.slice(primeira.length + 1)
     }
+    // Sobrou linha que não é quadro: ainda há texto do cabeçalho.
+    if (resto.split('\n').some((linha) => linha !== '' && !linha.startsWith('    at '))) return []
   }
   const saida: string[] = []
   for (const linha of resto.split('\n')) {
@@ -150,7 +157,7 @@ export function descrever(valor: unknown, { tipo, arquivo, codigoConhecido }: Op
 
   const codigo = ler(valor, 'code')
   if (typeof codigo === 'string' && codigo.length <= 80) {
-    let conhecido = CODIGOS_NODE.has(codigo) || /^ERR_[A-Z_]{2,60}$/.test(codigo)
+    let conhecido = CODIGOS_NODE.has(codigo)
     try {
       conhecido ||= codigoConhecido?.(codigo) === true
     } catch {

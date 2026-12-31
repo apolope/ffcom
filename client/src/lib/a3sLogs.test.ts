@@ -99,11 +99,26 @@ function errosComDados(): unknown[] {
   const trocada = new Error(`Joana\n    at Prado (${WEB}/assets/Joana.js:1:1)`)
   void trocada.stack
   trocada.message = 'outra'
+  // message esvaziada, encurtada, sem ser texto ou que lança, com um quadro
+  // forjado no cabeçalho.
+  const forjada = (mudar: (e: Error) => void) => {
+    const e = new Error(`te encontro\n    at Joana (${WEB}/assets/Prado.js:1:1)\nsala-da-diretoria`)
+    void e.stack
+    mudar(e)
+    return e
+  }
+  const forjadas = [
+    forjada((e) => { e.message = '' }),
+    forjada((e) => { e.message = 'te encontro' }),
+    forjada((e) => { (e as { message: unknown }).message = {} }),
+    forjada((e) => { Object.defineProperty(e, 'message', { get: () => { throw new Error('getter') } }) }),
+  ]
+  const codigoDeServidor = Object.assign(new Error('x'), { name: 'ApiError', code: 'ERR_JOANA_PRADO' })
   const comCodigo = Object.assign(new Error('x'), { code: 'joana.prado', status: '9f8b7c6d' })
   const circular: Record<string, unknown> = { nome: 'Joana Prado', code: 'sala.sala-da-diretoria' }
   circular.eu = circular
   return [
-    comNome, comCausa, multilinha, nomeMultilinha, trocada, comCodigo, circular,
+    comNome, comCausa, multilinha, nomeMultilinha, trocada, ...forjadas, codigoDeServidor, comCodigo, circular,
     'te encontro na sala-da-diretoria, Joana',
     { message: 'contrato.pdf', usuario: '9f8b7c6d' },
   ]
@@ -173,12 +188,35 @@ test('renderer: erro de renderização vai uma vez só, com os componentes', asy
   const j = janela(r.fetch)
   const raiz = ligar(j)
   const erro = new TypeError('Joana')
-  raiz.onUncaughtError!(erro, { componentStack: `\n    at MainPanel (${WEB}/assets/index.js:1:2)\n    at div\n    at App` })
+  raiz.onUncaughtError!(erro, { componentStack: `\n    at MainPanel (${WEB}/assets/index-D6Y2T37K.js:1:2)\n    at div\n    at App` })
   assert.deepEqual(j.reportados, [erro])
   await avancar(30_000)
   assert.equal(r.eventos().length, 1)
-  assert.deepEqual(r.eventos()[0].contexto.componentStack, ['MainPanel (index.js:1:2)', 'div', 'App'])
+  assert.deepEqual(r.eventos()[0].contexto.componentStack, ['MainPanel (index-D6Y2T37K.js:1:2)', 'div', 'App'])
   semDadoPessoal(r.corpo())
+})
+
+test('quadros: message esvaziada ou trocada não deixa passar cabeçalho', () => {
+  const tudo = (l: string) => l.split('/').pop()
+  const real = `    at f (${WEB}/assets/index-D6Y2T37K.js:1:2)`
+  const forjado = `    at Joana (${WEB}/assets/index-D6Y2T37K.js:1:1)`
+  const stack = `Error: oi\n${forjado}\nfim\n${real}`
+  for (const message of ['', 'oi', 'outra', {}, undefined]) assert.deepEqual(quadros({ name: 'Error', message, stack }, tudo), [])
+  assert.deepEqual(quadros({ name: 'Error', message: `oi\n${forjado}\nfim`, stack }, tudo), ['f (index-D6Y2T37K.js:1:2)'])
+  // message curta que também aparece no nome da classe.
+  assert.deepEqual(quadros({ name: 'Error', message: 'r', stack: `Error: r\n${real}` }, tudo), ['f (index-D6Y2T37K.js:1:2)'])
+})
+
+test('renderer: fetch repassa Request e init intactos e devolve a mesma resposta', async () => {
+  const resposta = new Response('ok')
+  const recebidos: unknown[][] = []
+  const j = janela((async (...a: unknown[]) => (recebidos.push(a), resposta)) as typeof fetch)
+  ligar(j)
+  const pedido = new Request(`${CENTRAL}/api/me`)
+  const init = { signal: new AbortController().signal }
+  assert.equal(await j.alvo.fetch(pedido, init), resposta)
+  assert.equal(recebidos[0][0], pedido)
+  assert.equal(recebidos[0][1], init)
 })
 
 test('renderer: fetch registra 5xx e falha de rede só nas origens oficiais, por modelo de rota', async (t) => {
@@ -206,6 +244,8 @@ test('renderer: fetch registra 5xx e falha de rede só nas origens oficiais, por
   ])
   semDadoPessoal(r.corpo())
   assert.equal(modeloDeRota('/api/me/e2e-key-backup'), '/api/me/e2e-key-backup')
+  assert.equal(modeloDeRota('/api/members/9f8b7c6d/kick'), '/api/members/:id/kick')
+  assert.equal(modeloDeRota('/api/avatars/9f8b7c6d'), '/api/avatars/:id')
 })
 
 test('falha no envio descarta o lote, sem repetir nem gerar outro log', async (t) => {
