@@ -15,6 +15,12 @@ One section per published tag, in the exact format below (the site and the CI ch
 
 `<component>` is one of: `client` (the app), `central` (server-central), `channel` (server-channel), `channel-image` (the server-channel container image), `site` (this home page). Items accept `code` in backticks and **bold**. Text outside the sections (like this) is ignored by the site.
 
+## client v0.27.0 · 2026-12-31
+- When something fails on screen, the browser and desktop apps let A3S know, so the problem can be found and fixed. They send the type of error, the point in the code, the app version, the browser or system and a random session identifier; names, messages and files are not sent. The Android app sends nothing.
+
+## site v0.9.2 · 2026-12-31
+- The Privacy section explains what the app sends to A3S when an error happens on screen.
+
 ## channel v0.13.1 · 2026-11-13
 - The server starts even when sign-in (Authentik) is down, instead of restarting over and over: it keeps retrying in the background until sign-in is back, and the launcher no longer gives up on the service because of it.
 - While sign-in doesn't respond, people get "sign-in is unavailable right now; try again in a moment" (code `auth.issuer_unavailable`, HTTP 503) instead of having their session rejected, and everything recovers on its own once sign-in is back.
