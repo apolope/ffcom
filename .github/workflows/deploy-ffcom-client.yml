@@ -81,6 +81,9 @@ jobs:
 
       - name: Build e push da imagem
         working-directory: client
+        env:
+          # Envio de erros ao a3s-logs; sem o secret, o bundle sai sem envio.
+          VITE_A3S_LOG_TOKEN: ${{ secrets.A3S_LOG_TOKEN }}
         run: |
           # Arquivos de idioma ficam na raiz do repositório, fora do contexto
           # do Docker (ver client/Dockerfile e o alias @locales do vite.config.ts).
@@ -93,6 +96,7 @@ jobs:
           docker buildx build "${TAGS[@]}" \
             --build-arg VITE_SERVER_CENTRAL_URL="${VITE_SERVER_CENTRAL_URL}" \
             --build-arg VITE_APP_VERSION="${VERSION}" \
+            --build-arg VITE_A3S_LOG_TOKEN \
             -f Dockerfile --push .
 
       - name: Deploy ffcom-client
@@ -154,6 +158,7 @@ jobs:
         working-directory: client
         env:
           VITE_APP_VERSION: ${{ steps.version.outputs.tag }}
+          VITE_A3S_LOG_TOKEN: ${{ secrets.A3S_LOG_TOKEN }}
         run: |
           npm ci
           npm run build:electron
