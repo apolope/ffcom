@@ -12,10 +12,13 @@ import (
 )
 
 // Status de um pedido de cadastro (coluna signup_requests.status, ver
-// migration 0011_signup_requests).
+// migrations 0011_signup_requests e 0017_signup_invite). invited e expired
+// só aparecem no modo convite (SIGNUP_MODE=invite).
 const (
 	SignupPending   = "pending"
 	SignupApproving = "approving"
+	SignupInvited   = "invited"
+	SignupExpired   = "expired"
 	SignupApproved  = "approved"
 	SignupRejected  = "rejected"
 )
@@ -52,9 +55,26 @@ type SignupRequest struct {
 	LinkedExisting bool
 	// Language é o idioma do site quando o pedido foi feito (um de
 	// SupportedLanguages), ou nil.
-	Language  *string
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	Language *string
+	// InvitationUUID e InvitationExpiresAt são o convite do Authentik no
+	// modo convite (nil no modo legacy). O uuid é o token do link: não vai
+	// para log nem para o Telegram. Validade sem uuid é convite pedido cuja
+	// resposta se perdeu: ele pode existir no Authentik.
+	InvitationUUID      *string
+	InvitationExpiresAt *time.Time
+	// InvitationWatchUntil é até quando a conta ainda pode aparecer por um
+	// link aberto antes de o convite ser apagado, e InvitationAlertedAt,
+	// quando o Telegram foi avisado de que ela apareceu.
+	InvitationWatchUntil *time.Time
+	InvitationAlertedAt  *time.Time
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+}
+
+// HadInvitation diz se o pedido já passou pelo modo convite, mesmo que o
+// convite não tenha chegado a ser confirmado ou já tenha sido apagado.
+func (r SignupRequest) HadInvitation() bool {
+	return r.InvitationUUID != nil || r.InvitationExpiresAt != nil || r.InvitationWatchUntil != nil
 }
 
 // NewSignup são os campos que a pessoa preenche no formulário, já
@@ -77,13 +97,17 @@ type SignupStore struct {
 
 const signupColumns = `id, full_name, coalesce(username, ''), email, coalesce(nickname, ''), reason,
 	existing_account, email_accounts, status, client_ip, telegram_message_id, decided_by, decided_at,
-	failure, authentik_user_pk, authentik_username, linked_existing, language, created_at, updated_at`
+	failure, authentik_user_pk, authentik_username, linked_existing, language,
+	invitation_uuid::text, invitation_expires_at, invitation_watch_until, invitation_alerted_at,
+	created_at, updated_at`
 
 func scanSignup(row pgx.Row) (SignupRequest, error) {
 	var s SignupRequest
 	err := row.Scan(&s.ID, &s.FullName, &s.Username, &s.Email, &s.Nickname, &s.Reason,
 		&s.ExistingAccount, &s.EmailAccounts, &s.Status, &s.ClientIP, &s.TelegramMessageID, &s.DecidedBy, &s.DecidedAt,
-		&s.Failure, &s.AuthentikUserPK, &s.AuthentikUsername, &s.LinkedExisting, &s.Language, &s.CreatedAt, &s.UpdatedAt)
+		&s.Failure, &s.AuthentikUserPK, &s.AuthentikUsername, &s.LinkedExisting, &s.Language,
+		&s.InvitationUUID, &s.InvitationExpiresAt, &s.InvitationWatchUntil, &s.InvitationAlertedAt,
+		&s.CreatedAt, &s.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SignupRequest{}, ErrNotFound
 	}
@@ -184,59 +208,198 @@ func (s *SignupStore) ListUnsent(ctx context.Context, before time.Time, limit in
 // relê com Get para contar o que aconteceu. Um clique só avança; dois
 // cliques simultâneos em Aprovar não criam o usuário duas vezes.
 func (s *SignupStore) ClaimApproval(ctx context.Context, id, decidedBy string) (SignupRequest, error) {
+	return s.claim(ctx, id, decidedBy, SignupPending)
+}
+
+// ClaimResend é ClaimApproval para o botão Reenviar do modo convite: pega o
+// pedido convidado ou com o convite vencido.
+func (s *SignupStore) ClaimResend(ctx context.Context, id, decidedBy string) (SignupRequest, error) {
+	return s.claim(ctx, id, decidedBy, SignupInvited, SignupExpired)
+}
+
+func (s *SignupStore) claim(ctx context.Context, id, decidedBy string, from ...string) (SignupRequest, error) {
 	query := `
 		UPDATE signup_requests
 		SET status = 'approving', decided_by = $2, updated_at = now()
-		WHERE id = $1 AND (status = 'pending' OR (status = 'approving' AND updated_at < now() - $3::interval))
+		WHERE id = $1 AND (status = ANY($4) OR (status = 'approving' AND updated_at < now() - $3::interval))
 		RETURNING ` + signupColumns
-	req, err := scanSignup(s.pool.QueryRow(ctx, query, id, decidedBy, fmt.Sprintf("%d seconds", int(signupApprovalStale.Seconds()))))
+	req, err := scanSignup(s.pool.QueryRow(ctx, query, id, decidedBy, fmt.Sprintf("%d seconds", int(signupApprovalStale.Seconds())), from))
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return SignupRequest{}, fmt.Errorf("signups: reservar aprovação: %w", err)
 	}
 	return req, err
 }
 
+// transition aplica set ao pedido cur, se ele ainda estiver como foi lido: o
+// mesmo status e o mesmo convite (uuid e validade). Sem essa amarra, quem leu
+// o pedido antes de um Reenviar decidiria sobre o convite novo achando que é
+// o velho. cond é uma condição a mais ("" para nenhuma); args são os
+// parâmetros de set e cond, a partir de $5. ErrNotFound quando o pedido
+// mudou (ou não existe): quem chama relê com Get.
+func (s *SignupStore) transition(ctx context.Context, what string, cur SignupRequest, set, cond string, args ...any) (SignupRequest, error) {
+	query := `UPDATE signup_requests SET ` + set + `
+		WHERE id = $1 AND status = $2
+			AND invitation_uuid IS NOT DISTINCT FROM $3::uuid
+			AND invitation_expires_at IS NOT DISTINCT FROM $4::timestamptz`
+	if cond != "" {
+		query += ` AND (` + cond + `)`
+	}
+	query += ` RETURNING ` + signupColumns
+	params := append([]any{cur.ID, cur.Status, cur.InvitationUUID, cur.InvitationExpiresAt}, args...)
+	req, err := scanSignup(s.pool.QueryRow(ctx, query, params...))
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return SignupRequest{}, fmt.Errorf("signups: %s: %w", what, err)
+	}
+	return req, err
+}
+
+// watchInvitation é o trecho de SET que registra até quando acompanhar um
+// link que já podia estar aberto (parâmetro $5; nulo não muda nada). Um link
+// novo a acompanhar vale um aviso novo.
+const watchInvitation = `invitation_watch_until = GREATEST(invitation_watch_until, $5::timestamptz),
+	invitation_alerted_at = CASE WHEN $5::timestamptz IS NULL THEN invitation_alerted_at END`
+
 // ReleaseApproval devolve a pendente um pedido cuja aprovação falhou,
 // guardando o motivo, para alguém clicar de novo ou reprovar.
-func (s *SignupStore) ReleaseApproval(ctx context.Context, id, failure string) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE signup_requests SET status = 'pending', decided_by = NULL, failure = $2, updated_at = now()
-		WHERE id = $1 AND status = 'approving'`, id, failure)
-	if err != nil {
-		return fmt.Errorf("signups: liberar aprovação: %w", err)
-	}
-	return nil
+func (s *SignupStore) ReleaseApproval(ctx context.Context, cur SignupRequest, failure string) error {
+	_, err := s.transition(ctx, "liberar aprovação", cur,
+		`status = 'pending', decided_by = NULL, failure = $5, updated_at = now()`,
+		`status = 'approving'`, failure)
+	return err
+}
+
+// ClaimDecision reserva (approving) o pedido cur para reprovar ou cancelar,
+// como ClaimApproval faz para aprovar: enquanto o convite é apagado no
+// Authentik, um Reenviar não cria outro nem o notificador mexe no pedido.
+// decided_by não muda, porque o pedido pode acabar concluído em nome de quem
+// aprovou. Quem reserva precisa terminar com Reject, ReopenInvited,
+// FinishApproval ou RestoreDecision.
+func (s *SignupStore) ClaimDecision(ctx context.Context, cur SignupRequest) (SignupRequest, error) {
+	return s.transition(ctx, "reservar decisão", cur, `status = 'approving', updated_at = now()`,
+		`status IN ('pending', 'invited', 'expired') OR (status = 'approving' AND updated_at < now() - $5::interval)`,
+		fmt.Sprintf("%d seconds", int(signupApprovalStale.Seconds())))
+}
+
+// RestoreDecision desfaz ClaimDecision, devolvendo o pedido ao status em que
+// estava.
+func (s *SignupStore) RestoreDecision(ctx context.Context, cur SignupRequest, status string) error {
+	_, err := s.transition(ctx, "desfazer reserva", cur, `status = $5, updated_at = now()`, `status = 'approving'`, status)
+	return err
 }
 
 // FinishApproval marca o pedido como aprovado, com o usuário do Authentik
 // criado ou, se linkedExisting, o que já existia e só entrou no grupo.
 // warning guarda o que não saiu como esperado sem desfazer a aprovação (ex.
-// o e-mail de senha falhou), ou nil.
-func (s *SignupStore) FinishApproval(ctx context.Context, id string, authentikUserPK int64, authentikUsername string, linkedExisting bool, warning *string) (SignupRequest, error) {
-	query := `
-		UPDATE signup_requests
-		SET status = 'approved', authentik_user_pk = $2, authentik_username = $3, linked_existing = $4,
-			failure = $5, decided_at = now(), updated_at = now()
-		WHERE id = $1 AND status = 'approving'
-		RETURNING ` + signupColumns
-	req, err := scanSignup(s.pool.QueryRow(ctx, query, id, authentikUserPK, authentikUsername, linkedExisting, warning))
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		return SignupRequest{}, fmt.Errorf("signups: concluir aprovação: %w", err)
-	}
-	return req, err
+// o e-mail de senha falhou), ou nil. No modo convite também conclui o pedido
+// invited ou expired, quando o notificador acha a conta criada pelo convite
+// (quem abriu o link antes do prazo pode terminar depois dele).
+func (s *SignupStore) FinishApproval(ctx context.Context, cur SignupRequest, authentikUserPK int64, authentikUsername string, linkedExisting bool, warning *string) (SignupRequest, error) {
+	return s.transition(ctx, "concluir aprovação", cur,
+		`status = 'approved', authentik_user_pk = $5, authentik_username = $6, linked_existing = $7,
+			failure = $8, decided_at = now(), updated_at = now()`,
+		`status IN ('approving', 'invited', 'expired')`,
+		authentikUserPK, authentikUsername, linkedExisting, warning)
 }
 
-// Reject reprova um pedido pendente. ErrNotFound quando o pedido não existe
-// ou não está mais pendente.
-func (s *SignupStore) Reject(ctx context.Context, id, decidedBy string) (SignupRequest, error) {
-	query := `
-		UPDATE signup_requests
-		SET status = 'rejected', decided_by = $2, decided_at = now(), updated_at = now()
-		WHERE id = $1 AND status = 'pending'
-		RETURNING ` + signupColumns
-	req, err := scanSignup(s.pool.QueryRow(ctx, query, id, decidedBy))
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		return SignupRequest{}, fmt.Errorf("signups: reprovar: %w", err)
+// Reject reprova o pedido cur: pendente que nunca teve convite, ou reservado
+// por ClaimDecision, com o convite já apagado. watchUntil é até quando
+// acompanhar o link que já podia estar aberto (nil se não estava).
+func (s *SignupStore) Reject(ctx context.Context, cur SignupRequest, decidedBy string, watchUntil *time.Time) (SignupRequest, error) {
+	return s.transition(ctx, "reprovar", cur,
+		`status = 'rejected', decided_by = $6, decided_at = now(), updated_at = now(), `+watchInvitation,
+		`status IN ('pending', 'approving')`, watchUntil, decidedBy)
+}
+
+// BeginInvitation registra, antes de pedir o convite ao Authentik, que o
+// pedido em approving vai ter um, com a validade expiresAt. Se a resposta se
+// perder, é o que diz que pode haver um convite a apagar. watchUntil é o
+// link do convite anterior a acompanhar, se houver.
+func (s *SignupStore) BeginInvitation(ctx context.Context, cur SignupRequest, expiresAt time.Time, watchUntil *time.Time) (SignupRequest, error) {
+	return s.transition(ctx, "registrar convite a criar", cur,
+		`invitation_uuid = NULL, invitation_expires_at = $6, updated_at = now(), `+watchInvitation,
+		`status = 'approving'`, watchUntil, expiresAt)
+}
+
+// ForgetInvitation tira do pedido em approving o convite que acabou de ser
+// apagado no Authentik, antes de criar outro.
+func (s *SignupStore) ForgetInvitation(ctx context.Context, cur SignupRequest, watchUntil *time.Time) (SignupRequest, error) {
+	return s.transition(ctx, "esquecer convite", cur,
+		`invitation_uuid = NULL, invitation_expires_at = NULL, updated_at = now(), `+watchInvitation,
+		`status = 'approving'`, watchUntil)
+}
+
+// MarkInvited registra o convite criado para o pedido em approving.
+func (s *SignupStore) MarkInvited(ctx context.Context, cur SignupRequest, invitationUUID string, expiresAt time.Time) (SignupRequest, error) {
+	return s.transition(ctx, "marcar convidado", cur,
+		`status = 'invited', invitation_uuid = $5::uuid, invitation_expires_at = $6, failure = NULL,
+			decided_at = now(), updated_at = now()`,
+		`status = 'approving'`, invitationUUID, expiresAt)
+}
+
+// MarkExpired marca o pedido convidado cujo convite, o que está em cur,
+// venceu sem a conta ser criada.
+func (s *SignupStore) MarkExpired(ctx context.Context, cur SignupRequest) (SignupRequest, error) {
+	return s.transition(ctx, "marcar vencido", cur, `status = 'expired', updated_at = now()`, `status = 'invited'`)
+}
+
+// ReopenInvited devolve a pendente, com o motivo em failure, um pedido
+// reservado por ClaimDecision: o convite foi cancelado ou não tem mais como
+// dar certo (ex. o nome de usuário foi tomado). Quem decide clica de novo em
+// Aprovar ou reprova. O convite já tem de ter sido apagado; watchUntil é como
+// em Reject.
+func (s *SignupStore) ReopenInvited(ctx context.Context, cur SignupRequest, failure string, watchUntil *time.Time) (SignupRequest, error) {
+	return s.transition(ctx, "reabrir convidado", cur,
+		`status = 'pending', decided_by = NULL, decided_at = NULL, failure = $6,
+			invitation_uuid = NULL, invitation_expires_at = NULL, updated_at = now(), `+watchInvitation,
+		`status = 'approving'`, watchUntil, failure)
+}
+
+// ClaimLateAlert reserva o aviso de que a conta do pedido cancelado ou
+// reprovado apareceu. ErrNotFound se ele já foi dado ou o pedido mudou.
+func (s *SignupStore) ClaimLateAlert(ctx context.Context, cur SignupRequest) (SignupRequest, error) {
+	return s.transition(ctx, "reservar aviso de conta", cur, `invitation_alerted_at = now()`,
+		`status IN ('pending', 'rejected') AND invitation_watch_until IS NOT NULL AND invitation_alerted_at IS NULL`)
+}
+
+// ReleaseLateAlert desfaz ClaimLateAlert quando o Telegram não recebeu o
+// aviso, para o notificador tentar de novo.
+func (s *SignupStore) ReleaseLateAlert(ctx context.Context, cur SignupRequest) error {
+	_, err := s.transition(ctx, "liberar aviso de conta", cur, `invitation_alerted_at = NULL`, "")
+	return err
+}
+
+// ListFollowed devolve os pedidos cuja conta o notificador procura no
+// Authentik, em now: os convidados, os vencidos com validade depois de
+// expiredSince, e os cancelados ou reprovados com o link possivelmente aberto
+// e sem aviso dado. Os conferidos há mais tempo (MarkChecked) vêm primeiro,
+// para o limite não deixar ninguém sempre de fora.
+func (s *SignupStore) ListFollowed(ctx context.Context, now, expiredSince time.Time, limit int) ([]SignupRequest, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+signupColumns+` FROM signup_requests
+		WHERE status = 'invited'
+			OR (status = 'expired' AND invitation_expires_at > $2)
+			OR (status IN ('pending', 'rejected') AND invitation_watch_until > $1 AND invitation_alerted_at IS NULL)
+		ORDER BY invitation_checked_at NULLS FIRST, updated_at LIMIT $3`, now, expiredSince, limit)
+	if err != nil {
+		return nil, fmt.Errorf("signups: listar acompanhados: %w", err)
 	}
-	return req, err
+	defer rows.Close()
+	var out []SignupRequest
+	for rows.Next() {
+		req, err := scanSignup(rows)
+		if err != nil {
+			return nil, fmt.Errorf("signups: scan: %w", err)
+		}
+		out = append(out, req)
+	}
+	return out, rows.Err()
+}
+
+// MarkChecked registra que o notificador conferiu o pedido id agora. Não
+// mexe em updated_at, que conta o tempo das reservas.
+func (s *SignupStore) MarkChecked(ctx context.Context, id string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE signup_requests SET invitation_checked_at = now() WHERE id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("signups: marcar conferido: %w", err)
+	}
+	return nil
 }

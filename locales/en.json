@@ -546,9 +546,10 @@
     },
     "signup": {
       "check_unavailable": "could not check right now",
-      "decision_invalid": "decision must be approve or reject",
+      "decision_invalid": "decision must be approve, reject, resend or cancel",
       "email_approved": "there is already an approved account with this e-mail; check the set-password e-mail or sign in to the app",
       "email_invalid": "invalid e-mail",
+      "email_invited": "we already sent an invitation to this e-mail; check your inbox (and spam folder) to set your password",
       "email_pending": "there is already a request under review with this e-mail",
       "full_name_length": "the name must be between {{min}} and {{max}} characters",
       "hourly_limit": "too many requests right now; try again in an hour",
@@ -563,6 +564,7 @@
       "username_approved": "there is already an approved account with this username; check the set-password e-mail or sign in to the app",
       "username_check_failed": "error checking the name",
       "username_format": "the username must be {{min}} to {{max}} characters: lowercase letters without accents, numbers, dot, hyphen or underscore, starting with a letter or number",
+      "username_invited": "an invitation was already sent for this username",
       "username_pending": "there is already a request under review with this username",
       "username_reserved": "this username is reserved; choose another one",
       "username_taken": "this username is already taken; choose another one"
