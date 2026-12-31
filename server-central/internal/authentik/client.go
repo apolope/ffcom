@@ -204,6 +204,9 @@ var ErrNotFound = errors.New("authentik: não encontrado")
 // ErrForbidden é devolvido quando a API responde 403.
 var ErrForbidden = errors.New("authentik: sem permissão (403)")
 
+// ErrBadRequest é devolvido quando a API responde 400.
+var ErrBadRequest = errors.New("authentik: pedido recusado (400)")
+
 // InvitationNamePrefix é o começo obrigatório do nome dos convites do FFCom.
 const InvitationNamePrefix = "ffcom-signup-"
 
@@ -387,6 +390,9 @@ func (c *Client) doLabeled(ctx context.Context, method, path, label string, body
 		}
 		if resp.StatusCode == http.StatusForbidden {
 			return fmt.Errorf("%w: %s %s: %s", ErrForbidden, method, label, detail)
+		}
+		if resp.StatusCode == http.StatusBadRequest {
+			return fmt.Errorf("%w: %s %s: %s", ErrBadRequest, method, label, detail)
 		}
 		return fmt.Errorf("authentik: %s %s: %d %s", method, label, resp.StatusCode, detail)
 	}

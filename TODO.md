@@ -112,10 +112,10 @@ Ver `docs/architecture.md`, "Decisão: primeira implantação de teste" e a corr
 - [x] Status de presença escolhido (online, ocupado, ausente, invisível) com ausente automático após 10 min ocioso: `accounts.presence_status` (migration `0005`), `PUT /api/me/status`, frame `presence.idle`, `status` no `presence.update`; e `POST /api/accounts/lookup` para ligar membros de `server-channel` à conta pelo `oidcSubject`. Ver "Decisão: status de presença e avatar nas listas de membros"
 - [x] Implementar DMs: `server-central` como gateway de mensagens (armazenamento em Postgres + entrega via WebSocket)
 - [ ] Antes de ligar o cadastro por convite (`SIGNUP_MODE=invite`), que já está no código e vem desligado:
-  - [ ] acompanhar também o pedido `pending` que ainda tem convite vivo (reenvio que não conseguiu apagar o anterior, `MarkInvited` que falhou)
-  - [ ] reprovar depois do aviso de aceite tardio grava `rejected`, não `approved`
-  - [ ] o notificador solta sozinho o pedido preso em `approving` há mais de 5 minutos (queda no meio da decisão)
-  - [ ] recusa definitiva do Authentik ao criar o convite (400/403) não deixa o pedido marcado como "link pode estar aberto"
+  - [x] acompanhar também o pedido `pending` que ainda tem convite vivo (reenvio que não conseguiu apagar o anterior, `MarkInvited` que falhou)
+  - [x] reprovar depois do aviso de aceite tardio grava `rejected`, não `approved`
+  - [x] o notificador solta sozinho o pedido preso em `approving` há mais de 5 minutos (queda no meio da decisão)
+  - [x] recusa definitiva do Authentik ao criar o convite (400/403) não deixa o pedido marcado como "link pode estar aberto"
   - [ ] teste de ponta a ponta com e-mail de verdade
 - [x] API para o client listar/adicionar/remover servidores conhecidos (adição manual via IP/DNS ou convite — sem discovery automático)
 - [x] Upload de avatar — `internal/storage.AvatarStore` (disco local, chave fixa por conta), `POST/DELETE /api/me/avatar` + `GET /api/avatars/{id}`; UI em `client/src/components/AvatarDialog.tsx` (botão de conta no rodapé do `ServerRail`) e `UserAvatar.tsx` (usado ali, na lista de amigos e no cabeçalho de DM). Ver `docs/architecture.md`, "Decisão: upload de avatar de conta"
