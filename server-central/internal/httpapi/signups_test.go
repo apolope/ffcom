@@ -146,6 +146,9 @@ type fakeAuthentik struct {
 	// resposta. requests conta as chamadas à API.
 	loseCreate bool
 	requests   int
+	// refuseCreate, se não for zero, é o status com que a criação de convite
+	// é recusada.
+	refuseCreate int
 	// hook roda uma vez, antes de atender a próxima chamada que comece com
 	// hookOn ("DELETE /stages/"): é o clique concorrente dos testes.
 	hookOn string
@@ -368,6 +371,11 @@ func (f *fakeAuthentik) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && path == "/stages/invitation/invitations/":
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if f.refuseCreate != 0 {
+			w.WriteHeader(f.refuseCreate)
+			fmt.Fprint(w, `{"detail":"recusado"}`)
+			return
+		}
 		expires, _ := time.Parse(time.RFC3339, fmt.Sprint(body["expires"]))
 		data, _ := body["fixed_data"].(map[string]any)
 		f.invitesCreated++
@@ -1151,7 +1159,7 @@ func TestSignupInviteMode(t *testing.T) {
 		t.Fatalf("mensagem do cancelado: %s %v", text, data)
 	}
 	// Reenviar e cancelar fora do estado certo só explicam.
-	if out := decide(idC, "resend"); out["ok"] != false || !strings.Contains(out["message"].(string), "sem convite") {
+	if out := decide(idC, "resend"); out["ok"] != false || !strings.Contains(out["message"].(string), "Pedido pendente") {
 		t.Fatalf("reenviar pendente: %v", out)
 	}
 	if out := decide(idC, "cancel"); out["ok"] != false {

@@ -513,3 +513,317 @@ func TestSignupLegacyRejectMakesNoCalls(t *testing.T) {
 		t.Fatalf("reprovar de novo: %v %s", ok, message)
 	}
 }
+
+// O pedido pendente que ainda tem um convite vivo também é acompanhado: a
+// conta que aparecer gera um aviso, e o pedido continua com quem decide.
+func TestSignupPendingWithLiveInvitation(t *testing.T) {
+	h := newInviteHarness(t)
+	setups := map[string]func(id string){
+		// A resposta da criação se perdeu.
+		"perdida": func(id string) {
+			h.ak.loseCreate = true
+			if ok, message := h.decide(id, "approve"); ok {
+				t.Fatalf("aprovar com a resposta perdida: %s", message)
+			}
+		},
+		// O reenvio não conseguiu apagar o convite anterior.
+		"reenvio": func(id string) {
+			h.must(id, "approve")
+			h.ak.deleteForbidden = true
+			ok, message := h.decide(id, "resend")
+			h.ak.deleteForbidden = false
+			if ok {
+				t.Fatalf("reenviar sem apagar o anterior: %s", message)
+			}
+		},
+	}
+	for name, setup := range setups {
+		for _, decision := range []string{"approve", "reject"} {
+			id := h.signup(name + decision)
+			username := name + decision + h.suffix
+			setup(id)
+			if h.wantStatus(id, store.SignupPending); len(h.live(id)) != 1 {
+				t.Fatalf("%s: %d convites", name, len(h.live(id)))
+			}
+			h.poll(0)
+			if got := h.alerts(username); len(got) != 0 {
+				t.Fatalf("%s: aviso sem conta: %v", name, got)
+			}
+			h.ak.accept(t, invitationName(id))
+			// Depois do prazo ninguém mais procura.
+			h.poll(h.svc.cfg.inviteValidity() + lateAcceptWatch + time.Hour)
+			if got := h.alerts(username); len(got) != 0 {
+				t.Fatalf("%s: aviso fora do prazo: %v", name, got)
+			}
+			h.poll(0)
+			h.poll(0)
+			if got := h.alerts(username); len(got) != 1 || !strings.Contains(got[0], "continuava valendo") {
+				t.Fatalf("%s: avisos: %v", name, got)
+			}
+			h.wantStatus(id, store.SignupPending)
+
+			want := map[string]string{"approve": store.SignupApproved, "reject": store.SignupRejected}[decision]
+			h.must(id, decision)
+			h.wantStatus(id, want)
+			h.poll(0)
+			if got := h.alerts(username); len(got) != 1 {
+				t.Fatalf("%s: outro aviso depois de %s: %v", name, decision, got)
+			}
+		}
+	}
+}
+
+// Depois do aviso de aceite tardio, Reprovar é uma decisão sobre a conta que
+// já existe: o pedido fica reprovado, e a conta não é tocada.
+func TestSignupRejectAfterLateAlert(t *testing.T) {
+	h := newInviteHarness(t)
+	id := h.invited("ana")
+	inv := h.ak.open(t, invitationName(id))
+	h.must(id, "cancel")
+	user := h.ak.finish(t, inv)
+	h.poll(0)
+	if got := h.alerts("ana" + h.suffix); len(got) != 1 {
+		t.Fatalf("avisos: %v", got)
+	}
+	users := len(h.ak.users)
+	if message := h.must(id, "reject"); !strings.Contains(message, "não foi alterada") {
+		t.Fatalf("reprovar depois do aviso: %s", message)
+	}
+	req := h.wantStatus(id, store.SignupRejected)
+	if req.AuthentikUserPK != nil || len(h.ak.users) != users || !h.ak.members[user.PK] {
+		t.Fatalf("reprovar mexeu na conta: %+v", req)
+	}
+	if text := h.lastEdit(); !strings.Contains(text, "Reprovado") || !strings.Contains(text, "desative-a") {
+		t.Fatalf("mensagem: %s", text)
+	}
+	h.poll(0)
+	if got := h.alerts("ana" + h.suffix); len(got) != 1 {
+		t.Fatalf("outro aviso depois de reprovar: %v", got)
+	}
+
+	// Avisado, a conta foi apagada pela UI e o pedido, aprovado de novo: o
+	// aviso velho não vale para o convite novo.
+	id = h.invited("bia")
+	inv = h.ak.open(t, invitationName(id))
+	h.must(id, "cancel")
+	h.ak.finish(t, inv)
+	h.poll(0)
+	h.ak.mu.Lock()
+	h.ak.users = h.ak.users[:len(h.ak.users)-1]
+	h.ak.mu.Unlock()
+	h.must(id, "approve")
+	if req := h.wantStatus(id, store.SignupInvited); req.InvitationAlertedAt != nil || req.InvitationWatchUntil != nil {
+		t.Fatalf("o convite novo herdou o aviso: %+v", req)
+	}
+	inv = h.ak.open(t, invitationName(id))
+	h.must(id, "cancel")
+	h.ak.finish(t, inv)
+	h.poll(0)
+	if got := h.alerts("bia" + h.suffix); len(got) != 2 {
+		t.Fatalf("avisos dos dois convites: %v", got)
+	}
+}
+
+// O processo caiu no meio de uma decisão: passado o prazo da reserva, o
+// notificador devolve o pedido a pendente, sem perder o convite de vista.
+func TestSignupReleaseStuck(t *testing.T) {
+	h := newInviteHarness(t)
+	stick := func(id, age string) {
+		t.Helper()
+		if _, err := h.sql.Exec(t.Context(), `UPDATE signup_requests SET status = 'approving', updated_at = now() - $2::interval WHERE id = $1`, id, age); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release := func() {
+		t.Helper()
+		stuck, err := h.db.Signups.ListStuck(t.Context(), 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, req := range stuck {
+			if h.ids[req.ID] {
+				h.svc.releaseOne(t.Context(), req)
+			}
+		}
+	}
+
+	id := h.signup("ana")
+	stick(id, "4 minutes")
+	release()
+	h.wantStatus(id, store.SignupApproving)
+	stick(id, "6 minutes")
+	release()
+	if req := h.wantStatus(id, store.SignupPending); req.Failure == nil || *req.Failure != interruptedReason || req.DecidedBy != nil {
+		t.Fatalf("pedido solto: %+v", req)
+	}
+	if text := h.lastEdit(); !strings.Contains(text, "interrompida") || strings.Contains(text, "convite ainda valendo") {
+		t.Fatalf("mensagem sem convite: %s", text)
+	}
+	h.must(id, "approve")
+	h.wantStatus(id, store.SignupInvited)
+
+	// Com convite: aprovar de novo o aproveita, e reprovar o apaga.
+	for decision, want := range map[string]string{"approve": store.SignupInvited, "reject": store.SignupRejected} {
+		id := h.invited("b" + decision)
+		uuid := *h.get(id).InvitationUUID
+		stick(id, "6 minutes")
+		release()
+		if req := h.wantStatus(id, store.SignupPending); req.InvitationUUID == nil || !strings.Contains(h.lastEdit(), "convite ainda valendo") {
+			t.Fatalf("pedido solto com convite: %+v %s", req, h.lastEdit())
+		}
+		h.must(id, decision)
+		h.wantStatus(id, want)
+		live := h.live(id)
+		if decision == "approve" && (len(live) != 1 || live[0].PK != uuid) || decision == "reject" && len(live) != 0 {
+			t.Fatalf("%s depois de soltar: %+v", decision, live)
+		}
+	}
+
+	// Alguém retomou a decisão depois de o notificador ler a lista.
+	id = h.signup("caio")
+	stick(id, "6 minutes")
+	read := h.get(id)
+	if _, err := h.db.Signups.ClaimApproval(t.Context(), id, "@outra"); err != nil {
+		t.Fatal(err)
+	}
+	h.svc.releaseOne(t.Context(), read)
+	h.wantStatus(id, store.SignupApproving)
+
+	// Convite já vencido não é anunciado como valendo.
+	id = h.invited("davi")
+	if _, err := h.sql.Exec(t.Context(), `UPDATE signup_requests SET invitation_expires_at = now() - interval '1 hour' WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	stick(id, "6 minutes")
+	release()
+	if text := h.lastEdit(); !strings.Contains(text, "interrompida") || strings.Contains(text, "convite ainda valendo") {
+		t.Fatalf("mensagem com o convite vencido: %s", text)
+	}
+
+	// A edição que mostraria Aprovar e Reprovar falhou, e a mensagem ficou
+	// com os botões do convite: clicar neles refaz a mensagem.
+	for _, decision := range []string{"resend", "cancel"} {
+		id := h.invited("e" + decision)
+		stick(id, "6 minutes")
+		h.tg.fail = true
+		release()
+		h.tg.fail = false
+		h.wantStatus(id, store.SignupPending)
+		if strings.Contains(h.lastEdit(), "interrompida") {
+			t.Fatal("a edição devia ter falhado")
+		}
+		if ok, message := h.decide(id, decision); ok || !strings.Contains(message, "use Aprovar ou Reprovar") {
+			t.Fatalf("%s no pedido solto: %v %s", decision, ok, message)
+		}
+		if text := h.lastEdit(); !strings.Contains(text, "interrompida") {
+			t.Fatalf("a mensagem não foi refeita: %s", text)
+		}
+	}
+}
+
+// No modo legacy o notificador também solta o pedido preso, e reprovar avisa
+// que a aprovação interrompida pode já ter posto a conta no grupo.
+func TestSignupReleaseStuckLegacy(t *testing.T) {
+	h := newInviteHarness(t)
+	h.svc.cfg.Mode = SignupModeLegacy
+	id := h.signup("ana")
+	if _, err := h.sql.Exec(t.Context(), `UPDATE signup_requests SET status = 'approving', updated_at = now() - interval '6 minutes' WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RunSignupNotifier(ctx, h.db, h.svc.cfg, 100*time.Millisecond)
+	}()
+	for deadline := time.Now().Add(10 * time.Second); h.get(id).Status != store.SignupPending && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	// Deixa a volta em curso editar a mensagem antes de parar.
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	<-done
+	h.wantStatus(id, store.SignupPending)
+	if message := h.must(id, "reject"); !strings.Contains(message, "ffcom-users") {
+		t.Fatalf("reprovar o pedido solto: %s", message)
+	}
+	h.wantStatus(id, store.SignupRejected)
+	if text := h.lastEdit(); !strings.Contains(text, "Reprovado") || !strings.Contains(text, "ffcom-users; confira") {
+		t.Fatalf("mensagem: %s", text)
+	}
+}
+
+// O envio do aviso falhou enquanto alguém clicava em Aprovar: a reserva do
+// aviso é solta mesmo com o status mudado, e a volta seguinte avisa.
+func TestSignupAlertReleasedDuringClick(t *testing.T) {
+	h := newInviteHarness(t)
+	id := h.invited("ana")
+	inv := h.ak.open(t, invitationName(id))
+	h.must(id, "cancel")
+	h.ak.finish(t, inv)
+	claimed, err := h.db.Signups.ClaimLateAlert(t.Context(), h.get(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy, err := h.db.Signups.ClaimApproval(t.Context(), id, "@outra")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.Signups.ReleaseLateAlert(t.Context(), claimed); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.Signups.ReleaseApproval(t.Context(), busy, "falhou"); err != nil {
+		t.Fatal(err)
+	}
+	h.poll(0)
+	if got := h.alerts("ana" + h.suffix); len(got) != 1 {
+		t.Fatalf("avisos: %v", got)
+	}
+}
+
+// O Authentik respondeu que não criou o convite: não há link nenhum, e
+// reprovar não fala em link aberto. O do convite anterior continua contando.
+func TestSignupInvitationRefused(t *testing.T) {
+	h := newInviteHarness(t)
+	for _, status := range []int{http.StatusBadRequest, http.StatusForbidden} {
+		id := h.signup(fmt.Sprintf("ana%d", status))
+		h.ak.refuseCreate = status
+		if ok, message := h.decide(id, "approve"); ok {
+			t.Fatalf("aprovar com %d: %s", status, message)
+		}
+		if req := h.wantStatus(id, store.SignupPending); req.Failure == nil || req.HadInvitation() {
+			t.Fatalf("depois do %d: %+v", status, req)
+		}
+		if message := h.must(id, "reject"); message != "Reprovado" {
+			t.Fatalf("reprovar depois do %d: %s", status, message)
+		}
+
+		h.ak.refuseCreate = 0
+		id = h.invited(fmt.Sprintf("bia%d", status))
+		inv := h.ak.open(t, invitationName(id))
+		h.ak.refuseCreate = status
+		if ok, message := h.decide(id, "resend"); ok {
+			t.Fatalf("reenviar com %d: %s", status, message)
+		}
+		h.ak.refuseCreate = 0
+		if message := h.must(id, "reject"); !strings.Contains(message, openLinkText) {
+			t.Fatalf("reprovar com o link anterior aberto: %s", message)
+		}
+		h.ak.finish(t, inv)
+		h.poll(0)
+		if got := h.alerts(fmt.Sprintf("bia%d", status) + h.suffix); len(got) != 1 {
+			t.Fatalf("avisos do link anterior: %v", got)
+		}
+	}
+
+	// Um 500 não diz se o convite foi criado: a marca fica.
+	id := h.signup("caio")
+	h.ak.refuseCreate = http.StatusInternalServerError
+	if ok, message := h.decide(id, "approve"); ok {
+		t.Fatalf("aprovar com 500: %s", message)
+	}
+	h.ak.refuseCreate = 0
+	if req := h.wantStatus(id, store.SignupPending); req.InvitationExpiresAt == nil {
+		t.Fatalf("depois do 500: %+v", req)
+	}
+}

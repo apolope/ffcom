@@ -554,10 +554,15 @@ func decidedMessage(req store.SignupRequest, at time.Time) string {
 		}
 	} else {
 		fmt.Fprintf(&b, "❌ <b>Reprovado</b> por %s em %s.", telegram.Escape(by), when)
-		if linkMaybeOpen(req, at) {
+		if req.InvitationAlertedAt != nil {
+			b.WriteString("\n⚠️ A pessoa já tinha criado a conta pelo convite. Reprovar não mexe nela: se ainda existir, desative-a pela UI do Authentik.")
+		} else if linkMaybeOpen(req, at) {
 			fmt.Fprintf(&b, "\n⚠️ Atenção: %s.", openLinkWarning)
 		} else if req.InvitationExpiresAt != nil {
 			b.WriteString(" Convite apagado no Authentik.")
+		}
+		if wasInterrupted(req) {
+			fmt.Fprintf(&b, "\n⚠️ Atenção: %s.", interruptedWarning)
 		}
 	}
 	return b.String()
@@ -657,7 +662,7 @@ func describeDecided(req store.SignupRequest) string {
 	case store.SignupExpired:
 		return "Convite vencido; use Reenviar ou Reprovar"
 	case store.SignupPending:
-		return "Pedido ainda sem convite; use Aprovar ou Reprovar"
+		return "Pedido pendente; use Aprovar ou Reprovar"
 	}
 	return "Pedido em outro estado: " + req.Status
 }
@@ -698,12 +703,14 @@ func (s *signupService) approve(ctx context.Context, id, by string) (bool, strin
 		// Conta que já existia: tem senha, então não há e-mail a mandar. O
 		// idioma do pedido não é gravado nela: a role da conta de serviço
 		// não tem change_user, e o idioma dos e-mails vem da requisição.
-		done, err := s.signups.FinishApproval(ctx, req, user.PK, user.Username, true, nil)
+		saveCtx, cancel := detached(ctx)
+		defer cancel()
+		done, err := s.signups.FinishApproval(saveCtx, req, user.PK, user.Username, true, nil)
 		if err != nil {
 			log.Printf("cadastro: concluir pedido %s: %v", id, err)
 			return false, "Conta no grupo, mas o pedido não foi atualizado; confira os logs"
 		}
-		s.updateMessage(ctx, done)
+		s.updateMessage(saveCtx, done)
 		return true, "Aprovado; conta existente " + user.Username + " adicionada ao grupo"
 	}
 
@@ -717,12 +724,15 @@ func (s *signupService) approve(ctx context.Context, id, by string) (bool, strin
 		w := "O e-mail de definir senha não saiu; envie pela UI do Authentik (usuário > Enviar link de recuperação)."
 		warning = &w
 	}
-	done, err := s.signups.FinishApproval(ctx, req, user.PK, user.Username, false, warning)
+	// A conta já existe: registrar isso não depende do prazo do clique.
+	saveCtx, cancel := detached(ctx)
+	defer cancel()
+	done, err := s.signups.FinishApproval(saveCtx, req, user.PK, user.Username, false, warning)
 	if err != nil {
 		log.Printf("cadastro: concluir pedido %s: %v", id, err)
 		return false, "Conta criada, mas o pedido não foi atualizado; confira os logs"
 	}
-	s.updateMessage(ctx, done)
+	s.updateMessage(saveCtx, done)
 	if warning != nil {
 		return true, "Aprovado, mas o e-mail de senha falhou"
 	}
@@ -839,6 +849,18 @@ func (s *signupService) ensureInvitation(ctx context.Context, req store.SignupRe
 		SignupRequest: req.ID,
 		Locale:        locale,
 	})
+	if errors.Is(err, authentik.ErrBadRequest) || errors.Is(err, authentik.ErrForbidden) {
+		// O Authentik respondeu que não criou: não há link a apagar nem a
+		// acompanhar. O do convite anterior, se houver, segue em watchUntil.
+		saveCtx, cancel := detached(ctx)
+		defer cancel()
+		forgotten, forgetErr := s.signups.ForgetInvitation(saveCtx, req, nil)
+		if forgetErr != nil {
+			log.Printf("cadastro: esquecer convite recusado do pedido %s: %v", req.ID, forgetErr)
+			return authentik.Invitation{}, req, err
+		}
+		return authentik.Invitation{}, forgotten, err
+	}
 	if err != nil {
 		return authentik.Invitation{}, req, err
 	}
@@ -1112,8 +1134,14 @@ func (s *signupService) finishReject(ctx context.Context, cur store.SignupReques
 		return false, "Erro ao reprovar; tente de novo"
 	}
 	s.updateMessage(ctx, req)
+	if req.InvitationAlertedAt != nil {
+		return true, "Reprovado, mas a conta criada pelo convite não foi alterada; desative-a pela UI do Authentik"
+	}
 	if linkMaybeOpen(req, s.now()) {
 		return true, "Reprovado, mas " + openLinkWarning
+	}
+	if wasInterrupted(req) {
+		return true, "Reprovado, mas " + interruptedWarning
 	}
 	return true, "Reprovado"
 }
@@ -1126,7 +1154,8 @@ func isInvitationOpen(req store.SignupRequest) bool {
 // withdrawInvitation reserva o pedido cur e apaga o convite dele, para
 // reprovar ou cancelar. A reserva vem antes de falar com o Authentik: sem
 // ela, um Reenviar no meio criaria um convite que ninguém apagaria. Se a
-// conta já existe, conclui o pedido em vez disso. refusal não vazio é o aviso
+// conta já existe, conclui o pedido em vez disso, a não ser que o grupo já
+// tenha sido avisado dela: aí a decisão é sobre a conta, e vale. refusal não vazio é o aviso
 // a quem clicou de que não deu, com a reserva já solta; senão, quem chama
 // decide o pedido claimed, com watchUntil como em deleteInvitations.
 func (s *signupService) withdrawInvitation(ctx context.Context, cur store.SignupRequest) (claimed store.SignupRequest, watchUntil *time.Time, refusal string) {
@@ -1144,7 +1173,8 @@ func (s *signupService) withdrawInvitation(ctx context.Context, cur store.Signup
 		s.restoreDecision(ctx, claimed, cur)
 		return cur, nil, "Não deu para falar com o Authentik; tente de novo"
 	}
-	if ours != nil {
+	alerted := claimed.InvitationAlertedAt != nil
+	if ours != nil && !alerted {
 		saveCtx, cancel := detached(ctx)
 		defer cancel()
 		if done, err := s.signups.FinishApproval(saveCtx, claimed, ours.PK, ours.Username, false, nil); err == nil {
@@ -1160,6 +1190,11 @@ func (s *signupService) withdrawInvitation(ctx context.Context, cur store.Signup
 		log.Printf("cadastro: apagar convite do pedido %s: %v", cur.ID, err)
 		s.restoreDecision(ctx, claimed, cur)
 		return cur, nil, "Não deu para apagar o convite no Authentik; tente de novo"
+	}
+	if alerted {
+		// O convite sumiu porque a conta foi criada, e o aviso dela já foi
+		// dado: não há outro link a acompanhar.
+		watchUntil = nil
 	}
 	return claimed, watchUntil, ""
 }
@@ -1192,7 +1227,7 @@ func (s *signupService) resend(ctx context.Context, id, by string) (bool, string
 	}
 	req, err := s.signups.ClaimResend(ctx, id, by)
 	if errors.Is(err, store.ErrNotFound) {
-		return false, s.describeCurrent(ctx, id)
+		return false, s.refuseStale(ctx, id)
 	}
 	if err != nil {
 		log.Printf("cadastro: %v", err)
@@ -1220,7 +1255,7 @@ func (s *signupService) cancelInvitation(ctx context.Context, id, by string) (bo
 	}
 	// Em approving, só a reserva esquecida passa por ClaimDecision.
 	if !isInvitationOpen(cur) && (cur.Status != store.SignupApproving || !cur.HadInvitation()) {
-		return false, describeDecided(cur)
+		return false, s.refuseStale(ctx, id)
 	}
 	claimed, watchUntil, refusal := s.withdrawInvitation(ctx, cur)
 	if refusal != "" {
@@ -1312,8 +1347,8 @@ func registerSignupDecision(mux *http.ServeMux, db *store.Store, cfg SignupConfi
 // pollInvitations acompanha os pedidos do modo convite: conclui os que já têm
 // a conta criada pelo convite, mesmo depois de vencido, devolve a pendente os
 // cujo nome de usuário foi tomado por outra conta, marca vencidos os que
-// passaram da validade e avisa da conta que apareceu depois de o pedido ser
-// cancelado ou reprovado.
+// passaram da validade e avisa da conta que apareceu com o pedido cancelado,
+// reprovado ou ainda pendente.
 func (s *signupService) pollInvitations(ctx context.Context) {
 	now := s.now()
 	followed, err := s.signups.ListFollowed(ctx, now, now.Add(-lateAcceptWatch), 100)
@@ -1403,8 +1438,86 @@ func (s *signupService) reopenTaken(ctx context.Context, cur store.SignupRequest
 	s.showFailure(saveCtx, done, reason)
 }
 
-// alertLateAccount avisa no grupo, uma vez só, que a pessoa terminou o flow
-// por um link aberto antes de o pedido cur ser cancelado ou reprovado. A
+// interruptedReason é o motivo mostrado no pedido que ficou preso.
+const interruptedReason = "a decisão anterior foi interrompida antes de terminar"
+
+// interruptedWarning lembra que a decisão interrompida pode ter sido uma
+// aprovação que já tinha criado a conta ou posto a existente no grupo.
+const interruptedWarning = "a decisão interrompida pode já ter posto a conta em ffcom-users; confira na UI do Authentik"
+
+// wasInterrupted diz se a última coisa que aconteceu com o pedido, antes de
+// ser decidido, foi ser solto por releaseStuck.
+func wasInterrupted(req store.SignupRequest) bool {
+	return req.Failure != nil && *req.Failure == interruptedReason
+}
+
+// releaseStuck devolve a pendente os pedidos presos em approving: o processo
+// caiu, ou o banco falhou, no meio de uma decisão. Não dá para saber até onde
+// ela foi, então quem decide clica de novo. Aprovar aproveita a conta ou o
+// convite que já exista, e Reprovar apaga o convite.
+func (s *signupService) releaseStuck(ctx context.Context) {
+	stuck, err := s.signups.ListStuck(ctx, 100)
+	if err != nil {
+		log.Printf("cadastro: %v", err)
+		return
+	}
+	for _, req := range stuck {
+		s.releaseOne(ctx, req)
+	}
+}
+
+// releaseOne solta o pedido req, como lido da lista de presos.
+func (s *signupService) releaseOne(ctx context.Context, req store.SignupRequest) {
+	done, err := s.signups.ReleaseStuck(ctx, req, interruptedReason)
+	if errors.Is(err, store.ErrNotFound) {
+		return
+	}
+	if err != nil {
+		log.Printf("cadastro: %v", err)
+		return
+	}
+	log.Printf("cadastro: pedido %s estava preso em approving e voltou a pendente", req.ID)
+	s.showPending(ctx, done, s.pendingLine(done))
+}
+
+// pendingLine é o fim da mensagem do pedido pendente: o motivo de ele estar
+// assim e o que convém saber antes de decidir.
+func (s *signupService) pendingLine(req store.SignupRequest) string {
+	line := "⚠️ Pedido pendente"
+	if req.Failure != nil {
+		line += ": " + telegram.Escape(*req.Failure)
+	}
+	line += ". Aprove ou reprove."
+	if wasInterrupted(req) {
+		line += "\n⚠️ Antes de reprovar: " + interruptedWarning + "."
+	}
+	if req.InvitationExpiresAt != nil && req.InvitationExpiresAt.After(s.now()) {
+		line += "\n⚠️ Pode haver um convite ainda valendo; reprovar o apaga."
+	}
+	if linkMaybeOpen(req, s.now()) {
+		line += "\n⚠️ Atenção: " + openLinkWarning + "."
+	}
+	return line
+}
+
+// refuseStale é o aviso de que Reenviar ou Cancelar não vale para o pedido
+// id. Se ele estiver pendente, a mensagem ficou com botões velhos (a edição
+// falhou quando ele mudou), e é refeita com Aprovar e Reprovar.
+func (s *signupService) refuseStale(ctx context.Context, id string) string {
+	cur, err := s.signups.Get(ctx, id)
+	if err != nil {
+		return "Pedido não encontrado"
+	}
+	if cur.Status == store.SignupPending {
+		s.showPending(ctx, cur, s.pendingLine(cur))
+	}
+	return describeDecided(cur)
+}
+
+// alertLateAccount avisa no grupo, uma vez só, que a pessoa criou a conta
+// pelo convite com o pedido cur reprovado ou pendente: o link já estava
+// aberto quando o pedido foi decidido, ou o convite saiu sem o pedido ficar
+// convidado. A
 // conta não é tocada: quem decide é gente, pela UI do Authentik.
 func (s *signupService) alertLateAccount(ctx context.Context, cur store.SignupRequest, account authentik.User) {
 	claimed, err := s.signups.ClaimLateAlert(ctx, cur)
@@ -1416,12 +1529,16 @@ func (s *signupService) alertLateAccount(ctx context.Context, cur store.SignupRe
 		return
 	}
 	e := telegram.Escape
-	what, next := "reprovado", ""
+	title, what, next := "conta criada depois da decisão", "foi reprovado com o link do convite já aberto", ""
 	if cur.Status == store.SignupPending {
-		what, next = "devolvido a pendente", " Para aceitar a conta, clique em Aprovar no pedido."
+		what, next = "foi devolvido a pendente com o link do convite já aberto", " Para aceitar a conta, clique em Aprovar no pedido."
+		if cur.InvitationExpiresAt != nil {
+			// Cancelar apaga a validade; com ela, o convite ainda valia.
+			title, what = "conta criada com o pedido pendente", "está pendente, mas um convite dele continuava valendo"
+		}
 	}
-	text := fmt.Sprintf("⚠️ <b>FFCom · conta criada depois da decisão</b>\n\nO pedido de %s foi %s com o link do convite já aberto, e a pessoa criou a conta <code>%s</code>, no grupo ffcom-users. Nada foi alterado: se ela não deve entrar, desative a conta pela UI do Authentik.%s",
-		e(cur.FullName), what, e(account.Username), next)
+	text := fmt.Sprintf("⚠️ <b>FFCom · %s</b>\n\nO pedido de %s %s, e a pessoa criou a conta <code>%s</code>, no grupo ffcom-users. Nada foi alterado: se ela não deve entrar, desative a conta pela UI do Authentik.%s",
+		title, e(cur.FullName), what, e(account.Username), next)
 	if _, err := s.cfg.Telegram.SendMessage(ctx, text, nil); err != nil {
 		log.Printf("cadastro: avisar da conta do pedido %s: %v", cur.ID, err)
 		saveCtx, cancel := detached(ctx)
@@ -1434,7 +1551,9 @@ func (s *signupService) alertLateAccount(ctx context.Context, cur store.SignupRe
 
 // RunSignupNotifier reenvia ao Telegram, a cada interval, os pedidos cujo
 // envio falhou na hora do cadastro (Telegram fora do ar ou limite de
-// mensagens) e acompanha os convites do modo convite (pollInvitations).
+// mensagens), solta os que ficaram presos no meio de uma decisão
+// (releaseStuck, nos dois modos) e acompanha os convites do modo convite
+// (pollInvitations).
 // Pedidos que passaram pelo modo convite continuam acompanhados mesmo se o
 // servidor voltar ao modo legacy.
 func RunSignupNotifier(ctx context.Context, db *store.Store, cfg SignupConfig, interval time.Duration) {
@@ -1454,6 +1573,7 @@ func RunSignupNotifier(ctx context.Context, db *store.Store, cfg SignupConfig, i
 			for _, req := range pending {
 				s.notify(ctx, req)
 			}
+			s.releaseStuck(ctx)
 			s.pollInvitations(ctx)
 		}
 	}
