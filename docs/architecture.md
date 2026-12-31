@@ -2301,6 +2301,23 @@ Deliberadamente **não** adicionada a mesma checagem em `DELETE /api/roles/{id}`
 
 **Revisitar quando:** houver app para Linux, macOS ou iOS (uma entrada em `NATIVE_APPS`), se o app entrar na Play Store (o link do Android pode virar a página da loja) ou se o Windows em ARM ganhar build próprio.
 
+## Decisão: erros do client no a3s-logs
+
+**Contexto:** erro na tela ficava só no console de quem usa. A A3S tem uma pilha central de logs com um endpoint público para frontends (`https://logs-in.a3sitsolutions.com.br/v1/logs`, painel "A3S Frontends"), que mascara alguns formatos (e-mail, CPF), mas não reconhece nomes nem texto de conversa.
+
+**Decisão:**
+1. **Quem envia:** o client web/PWA (`ffcom-client`, só na origem `app.ffcom.a3sitsolutions.com.br`), o renderer do app desktop empacotado (`ffcom-desktop`, `app://ffcom`) e o main dele (`ffcom-desktop-main`). O app Android, o desenvolvimento e outras origens não enviam.
+2. **Token só no build** (`VITE_A3S_LOG_TOKEN`, do secret `A3S_LOG_TOKEN`; o job do Android não o recebe). Sem ele o envio fica desligado e o build passa, então cópias e forks não mandam nada para a A3S. O token vai dentro do bundle: separa projetos, não autentica.
+3. **Lista de permitidos em vez de mascaramento** (`client/src/lib/a3sLogs.ts`): nenhum texto livre sai. A `message`, o cabeçalho do stack, o `cause` e o `reason` que não é `Error` ficam de fora; saem a classe e a mensagem quando são de um conjunto fixo, o `code` conhecido, o status, os quadros do stack e do `componentStack` reconstruídos só com função, arquivo do app, linha e coluna, e a rota como modelo (`/api/dms/:id/messages`). `console.*` não é capturado.
+4. **Origens:** `error` e `unhandledrejection` da janela, `onUncaughtError`/`onCaughtError` do `createRoot` (que mantêm o comportamento padrão do React), 5xx e falha de rede do `fetch` para o server-central e o `channel-test` (servidores de terceiros não são observados), e no main `uncaughtExceptionMonitor`, `unhandledRejection` e `render-process-gone`.
+5. **Volume e falhas:** cada erro uma vez por sessão, no máximo 30 por página e 15 por processo do main, lotes de 10 com 10 s entre requisições, 8 s de tempo limite. Falhou (rede, 401, 413, 429, 5xx), o lote é descartado, sem repetição: o teto do servidor é de 3.000 eventos por hora para o projeto inteiro.
+
+**Sobre o main:** `uncaughtExceptionMonitor` só observa, e o diálogo de erro que o Electron mostra continua igual; um `process.on('uncaughtException')` o suprimiria. Para rejeições não há monitor: no main do Electron uma rejeição não tratada só imprime um aviso e o app segue, e registrar um ouvinte cala o aviso (conferido no Electron 44), então o ouvinte o imprime de novo. Num erro fatal o diálogo do Electron bloqueia o processo, e o evento só sai depois que a pessoa o fecha; se ela encerrar o app antes, perde-se.
+
+**Alternativas consideradas:** o módulo de exemplo da A3S com as regex de `limpar()` (manda a `message` e recoloca o lote na fila em 429/5xx/rede); uma error boundary com tela própria (mudaria o que a pessoa vê quando a renderização quebra); Sentry ou outro SDK (dependência nova e um serviço a mais para hospedar). Descartadas.
+
+**Revisitar quando:** os erros tratados (os que hoje só vão para o `console`) precisarem aparecer no painel: cada um entra por uma chamada explícita, com as mesmas regras.
+
 ## Questões em aberto (não resolvidas pela pesquisa, viram TODO)
 
 - **Mobile:** fora do escopo da v1 (cliente é web + desktop); o app Android segue em fases pelo [`android-runbook.md`](android-runbook.md) (ver "Decisão: app Android com Capacitor (fase 1)" e "Decisão: atualização do APK (fase 2)").

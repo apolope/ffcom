@@ -15,6 +15,12 @@ Uma seção por tag publicada, no formato exato abaixo (o site e a checagem do C
 
 `<componente>` é um de: `client` (o app), `central` (server-central), `channel` (server-channel), `channel-image` (imagem do container do server-channel), `site` (esta home page). Itens aceitam `código` entre crases e **negrito**. Texto fora das seções (como este) é ignorado pelo site.
 
+## client v0.27.0 · 2026-12-31
+- Quando algo falha na tela, o app no navegador e no computador avisa a A3S, para o problema ser encontrado e corrigido. Vão o tipo do erro, o ponto do código, a versão do app, o navegador ou sistema e um identificador aleatório da sessão; nomes, mensagens e arquivos não vão. O app Android não envia nada.
+
+## site v0.9.2 · 2026-12-31
+- A seção Privacidade conta o que o app envia à A3S quando acontece um erro na tela.
+
 ## channel v0.13.1 · 2026-11-13
 - O servidor sobe mesmo com o login (Authentik) fora do ar, em vez de reiniciar sem parar: ele tenta de novo em segundo plano até o login voltar, e o lançador não desiste mais do serviço por causa disso.
 - Enquanto o login não responde, quem entra recebe "o login está fora do ar no momento; tente de novo em instantes" (código `auth.issuer_unavailable`, HTTP 503) em vez de ter a sessão recusada, e tudo volta sozinho quando o login volta.

@@ -14,6 +14,10 @@ ENV VITE_SERVER_CENTRAL_URL=$VITE_SERVER_CENTRAL_URL
 # cada release, o que também garante um sw.js novo para o botão de atualizar.
 ARG VITE_APP_VERSION
 ENV VITE_APP_VERSION=$VITE_APP_VERSION
+# Token de envio de erros ao a3s-logs. Vazio (o padrão), o envio fica
+# desligado. Vai dentro do bundle: separa projetos, não autentica.
+ARG VITE_A3S_LOG_TOKEN
+ENV VITE_A3S_LOG_TOKEN=$VITE_A3S_LOG_TOKEN
 RUN npm run build
 
 FROM nginx:1.27-alpine

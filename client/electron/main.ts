@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import {
   app,
   BrowserWindow,
@@ -16,6 +17,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import electronUpdater from 'electron-updater'
 import { UiohookKey, uIOhook, type UiohookKeyboardEvent } from 'uiohook-napi'
+import { iniciarA3sLogsMain } from './a3sLogsMain.ts'
 import { isLanguage, setLanguage, t } from './i18n.ts'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -25,6 +27,18 @@ const VITE_DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL
 const DIST_DIR = path.join(__dirname, '../dist')
 const APP_SCHEME = 'app'
 const APP_ORIGIN = `${APP_SCHEME}://ffcom`
+
+// Erros do main para o a3s-logs (ver docs/architecture.md, "Decisão: erros do
+// client no a3s-logs"). Antes de tudo, para pegar falhas da inicialização. O
+// token entra no bundle do main no build, como no renderer.
+iniciarA3sLogsMain({
+  token: import.meta.env.VITE_A3S_LOG_TOKEN,
+  versao: app.getVersion(),
+  ativo: app.isPackaged,
+  app,
+  processo: process,
+  fetch,
+})
 
 // Esquema customizado (em vez de `file://` via loadFile) para o build
 // empacotado. Dois problemas que ele resolve de uma vez:
