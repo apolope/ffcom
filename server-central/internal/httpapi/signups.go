@@ -561,8 +561,8 @@ func decidedMessage(req store.SignupRequest, at time.Time) string {
 		} else if req.InvitationExpiresAt != nil {
 			b.WriteString(" Convite apagado no Authentik.")
 		}
-		if wasInterrupted(req) {
-			fmt.Fprintf(&b, "\n⚠️ Atenção: %s.", interruptedWarning)
+		if accessDoubtful(req) {
+			fmt.Fprintf(&b, "\n⚠️ Atenção: %s.", accessWarning)
 		}
 	}
 	return b.String()
@@ -744,16 +744,22 @@ func (s *signupService) approve(ctx context.Context, id, by string) (bool, strin
 func (s *signupService) failApproval(ctx context.Context, req store.SignupRequest, err error) (bool, string) {
 	log.Printf("cadastro: aprovar pedido %s: %v", req.ID, err)
 	reason := approvalFailure(err)
+	// O motivo guardado leva a dúvida desta tentativa e das anteriores: quem
+	// for reprovar precisa saber que a conta pode ter ficado no grupo.
+	stored := reason
+	if errors.Is(err, errMaybeInGroup) || errors.Is(err, errAccountNotSaved) || accessDoubtful(req) {
+		stored += "; " + store.SignupAccessDoubt
+	}
 	// A falha pode ser justamente o prazo do clique, e sem soltar a reserva o
 	// pedido ficaria preso em approving.
 	ctx, cancel := detached(ctx)
 	defer cancel()
-	if err := s.signups.ReleaseApproval(ctx, req, reason); errors.Is(err, store.ErrNotFound) {
+	if err := s.signups.ReleaseApproval(ctx, req, stored); errors.Is(err, store.ErrNotFound) {
 		return false, s.describeCurrent(ctx, req.ID)
 	} else if err != nil {
 		log.Printf("cadastro: %v", err)
 	}
-	s.showFailure(ctx, req, reason)
+	s.showFailure(ctx, req, stored)
 	return false, "Não aprovado: " + reason
 }
 
@@ -971,7 +977,7 @@ var errApprovalBlocked = errors.New("aprovação bloqueada")
 // o banco não gravou; aprovar de novo acha o convite ou a conta e conclui.
 var (
 	errInvitationNotSaved = fmt.Errorf("%w: o convite saiu, mas o pedido não foi gravado; aprove de novo para concluir", errApprovalBlocked)
-	errAccountNotSaved    = fmt.Errorf("%w: a conta está no grupo, mas o pedido não foi gravado; aprove de novo para concluir", errApprovalBlocked)
+	errAccountNotSaved    = fmt.Errorf("%w: a aprovação não foi gravada; aprove de novo para concluir", errApprovalBlocked)
 )
 
 // resolveUser acha a conta do Authentik que o pedido deve pôr no grupo e
@@ -1073,12 +1079,20 @@ func signupAttributes(req store.SignupRequest) map[string]any {
 	return attrs
 }
 
+// errMaybeInGroup é a falha ao pôr no grupo em que o Authentik pode ter
+// atendido o pedido: a resposta se perdeu ou veio um erro 5xx.
+var errMaybeInGroup = errors.New("a conta pode ter entrado no grupo")
+
 func (s *signupService) addToGroup(ctx context.Context, userPK int64) error {
 	group, err := s.cfg.Authentik.GroupUUID(ctx, s.cfg.UsersGroup)
 	if err != nil {
 		return err
 	}
-	return s.cfg.Authentik.AddToGroup(ctx, group, userPK)
+	err = s.cfg.Authentik.AddToGroup(ctx, group, userPK)
+	if err == nil || errors.Is(err, authentik.ErrForbidden) || errors.Is(err, authentik.ErrNotFound) || errors.Is(err, authentik.ErrBadRequest) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", errMaybeInGroup, err)
 }
 
 // approvalFailure resume o erro da aprovação para o Telegram (o aviso do
@@ -1140,8 +1154,8 @@ func (s *signupService) finishReject(ctx context.Context, cur store.SignupReques
 	if linkMaybeOpen(req, s.now()) {
 		return true, "Reprovado, mas " + openLinkWarning
 	}
-	if wasInterrupted(req) {
-		return true, "Reprovado, mas " + interruptedWarning
+	if accessDoubtful(req) {
+		return true, "Reprovado, mas " + accessWarning
 	}
 	return true, "Reprovado"
 }
@@ -1264,7 +1278,11 @@ func (s *signupService) cancelInvitation(ctx context.Context, id, by string) (bo
 	saveCtx, cancel := detached(ctx)
 	defer cancel()
 	when := s.now().In(brasilia).Format("02/01 15:04")
-	done, err := s.signups.ReopenInvited(saveCtx, claimed, "convite cancelado por "+by+" em "+when, watchUntil)
+	reason := "convite cancelado por " + by + " em " + when
+	if accessDoubtful(claimed) {
+		reason += "; " + store.SignupAccessDoubt
+	}
+	done, err := s.signups.ReopenInvited(saveCtx, claimed, reason, watchUntil)
 	if errors.Is(err, store.ErrNotFound) {
 		return false, s.describeCurrent(saveCtx, id)
 	}
@@ -1278,6 +1296,9 @@ func (s *signupService) cancelInvitation(ctx context.Context, id, by string) (bo
 	if linkMaybeOpen(done, s.now()) {
 		line += "\n⚠️ Atenção: " + openLinkWarning + "."
 		message += ", mas " + openLinkWarning
+	}
+	if accessDoubtful(done) {
+		line += "\n⚠️ Antes de reprovar: " + accessWarning + "."
 	}
 	s.showPending(saveCtx, done, line)
 	return true, message
@@ -1438,17 +1459,14 @@ func (s *signupService) reopenTaken(ctx context.Context, cur store.SignupRequest
 	s.showFailure(saveCtx, done, reason)
 }
 
-// interruptedReason é o motivo mostrado no pedido que ficou preso.
-const interruptedReason = "a decisão anterior foi interrompida antes de terminar"
+// accessWarning é o aviso a quem reprova um pedido em accessDoubtful: reprovar
+// não tira a conta do grupo.
+const accessWarning = store.SignupAccessDoubt + "; confira na UI do Authentik"
 
-// interruptedWarning lembra que a decisão interrompida pode ter sido uma
-// aprovação que já tinha criado a conta ou posto a existente no grupo.
-const interruptedWarning = "a decisão interrompida pode já ter posto a conta em ffcom-users; confira na UI do Authentik"
-
-// wasInterrupted diz se a última coisa que aconteceu com o pedido, antes de
-// ser decidido, foi ser solto por releaseStuck.
-func wasInterrupted(req store.SignupRequest) bool {
-	return req.Failure != nil && *req.Failure == interruptedReason
+// accessDoubtful diz se uma aprovação anterior deste pedido, interrompida ou
+// sem resposta do Authentik, pode ter posto a conta no grupo.
+func accessDoubtful(req store.SignupRequest) bool {
+	return req.Failure != nil && strings.Contains(*req.Failure, store.SignupAccessDoubt)
 }
 
 // releaseStuck devolve a pendente os pedidos presos em approving: o processo
@@ -1468,7 +1486,7 @@ func (s *signupService) releaseStuck(ctx context.Context) {
 
 // releaseOne solta o pedido req, como lido da lista de presos.
 func (s *signupService) releaseOne(ctx context.Context, req store.SignupRequest) {
-	done, err := s.signups.ReleaseStuck(ctx, req, interruptedReason)
+	done, err := s.signups.ReleaseStuck(ctx, req, store.SignupInterrupted)
 	if errors.Is(err, store.ErrNotFound) {
 		return
 	}
@@ -1477,7 +1495,27 @@ func (s *signupService) releaseOne(ctx context.Context, req store.SignupRequest)
 		return
 	}
 	log.Printf("cadastro: pedido %s estava preso em approving e voltou a pendente", req.ID)
-	s.showPending(ctx, done, s.pendingLine(done))
+	s.refreshPending(ctx, done)
+}
+
+// refreshPending refaz a mensagem do pedido pendente req. Ninguém reserva o
+// pedido para isso, então uma decisão tomada enquanto a edição não chegava
+// ao Telegram teria a mensagem dela trocada pela velha: relê o pedido e, se ele
+// mudou, mostra como ficou. Em approving, quem decide ainda vai editar.
+func (s *signupService) refreshPending(ctx context.Context, req store.SignupRequest) {
+	s.showPending(ctx, req, s.pendingLine(req))
+	cur, err := s.signups.Get(ctx, req.ID)
+	if err != nil {
+		log.Printf("cadastro: %v", err)
+		return
+	}
+	switch {
+	case cur.Status == store.SignupApproving || cur.UpdatedAt.Equal(req.UpdatedAt):
+	case cur.Status == store.SignupPending:
+		s.showPending(ctx, cur, s.pendingLine(cur))
+	default:
+		s.updateMessage(ctx, cur)
+	}
 }
 
 // pendingLine é o fim da mensagem do pedido pendente: o motivo de ele estar
@@ -1488,8 +1526,12 @@ func (s *signupService) pendingLine(req store.SignupRequest) string {
 		line += ": " + telegram.Escape(*req.Failure)
 	}
 	line += ". Aprove ou reprove."
-	if wasInterrupted(req) {
-		line += "\n⚠️ Antes de reprovar: " + interruptedWarning + "."
+	if req.InvitationAlertedAt != nil {
+		// O convite já foi usado: não há link nem convite a comentar.
+		return line + "\n⚠️ A pessoa já criou a conta pelo convite. Aprovar aceita a conta; reprovar não mexe nela."
+	}
+	if accessDoubtful(req) {
+		line += "\n⚠️ Antes de reprovar: " + accessWarning + "."
 	}
 	if req.InvitationExpiresAt != nil && req.InvitationExpiresAt.After(s.now()) {
 		line += "\n⚠️ Pode haver um convite ainda valendo; reprovar o apaga."
@@ -1509,7 +1551,7 @@ func (s *signupService) refuseStale(ctx context.Context, id string) string {
 		return "Pedido não encontrado"
 	}
 	if cur.Status == store.SignupPending {
-		s.showPending(ctx, cur, s.pendingLine(cur))
+		s.refreshPending(ctx, cur)
 	}
 	return describeDecided(cur)
 }

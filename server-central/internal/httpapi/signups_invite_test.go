@@ -28,6 +28,7 @@ type inviteHarness struct {
 	sql    *pgx.Conn
 	tg     *fakeTelegram
 	ak     *fakeAuthentik
+	akURL  string
 	svc    *signupService
 	suffix string
 	ids    map[string]bool
@@ -42,6 +43,7 @@ func newInviteHarness(t *testing.T) *inviteHarness {
 	t.Cleanup(tgSrv.Close)
 	akSrv := httptest.NewServer(h.ak)
 	t.Cleanup(akSrv.Close)
+	h.akURL = akSrv.URL
 	h.svc = newSignupService(h.db, SignupConfig{
 		Telegram:       telegram.New("TOKEN", "-100123", 42).WithBaseURL(tgSrv.URL),
 		Authentik:      authentik.New(akSrv.URL, "ak-token"),
@@ -184,6 +186,22 @@ func (h *inviteHarness) lastEdit() string {
 	h.tg.mu.Lock()
 	defer h.tg.mu.Unlock()
 	return h.tg.edited[len(h.tg.edited)-1]["text"].(string)
+}
+
+// lastButtons é o teclado da última edição, em JSON.
+func (h *inviteHarness) lastButtons() string {
+	h.tg.mu.Lock()
+	defer h.tg.mu.Unlock()
+	raw, _ := json.Marshal(h.tg.edited[len(h.tg.edited)-1]["reply_markup"])
+	return string(raw)
+}
+
+// stick deixa o pedido preso em approving há mais de 5 minutos.
+func (h *inviteHarness) stick(id string) {
+	h.t.Helper()
+	if _, err := h.sql.Exec(h.t.Context(), `UPDATE signup_requests SET status = 'approving', updated_at = now() - interval '6 minutes' WHERE id = $1`, id); err != nil {
+		h.t.Fatal(err)
+	}
 }
 
 const openLinkText = "pode já estar aberto"
@@ -653,7 +671,7 @@ func TestSignupReleaseStuck(t *testing.T) {
 	h.wantStatus(id, store.SignupApproving)
 	stick(id, "6 minutes")
 	release()
-	if req := h.wantStatus(id, store.SignupPending); req.Failure == nil || *req.Failure != interruptedReason || req.DecidedBy != nil {
+	if req := h.wantStatus(id, store.SignupPending); req.Failure == nil || *req.Failure != store.SignupInterrupted || req.DecidedBy != nil {
 		t.Fatalf("pedido solto: %+v", req)
 	}
 	if text := h.lastEdit(); !strings.Contains(text, "interrompida") || strings.Contains(text, "convite ainda valendo") {
@@ -717,6 +735,9 @@ func TestSignupReleaseStuck(t *testing.T) {
 		}
 		if text := h.lastEdit(); !strings.Contains(text, "interrompida") {
 			t.Fatalf("a mensagem não foi refeita: %s", text)
+		}
+		if buttons := h.lastButtons(); !strings.Contains(buttons, signupApproveData+id) || !strings.Contains(buttons, signupRejectData+id) || strings.Contains(buttons, signupResendData+id) {
+			t.Fatalf("botões da mensagem refeita: %s", buttons)
 		}
 	}
 }
@@ -825,5 +846,166 @@ func TestSignupInvitationRefused(t *testing.T) {
 	h.ak.refuseCreate = 0
 	if req := h.wantStatus(id, store.SignupPending); req.InvitationExpiresAt == nil {
 		t.Fatalf("depois do 500: %+v", req)
+	}
+}
+
+// A dúvida sobre a conta já estar no grupo continua no pedido quando outra
+// aprovação falha por outro motivo, até alguém decidir.
+func TestSignupAccessDoubt(t *testing.T) {
+	h := newInviteHarness(t)
+	h.svc.cfg.Mode = SignupModeLegacy
+	working := h.svc.cfg.Authentik
+	// Com o token errado o Authentik recusa tudo, antes de tocar em conta.
+	failApprove := func(id string) {
+		t.Helper()
+		h.svc.cfg.Authentik = authentik.New(h.akURL, "errado")
+		ok, message := h.decide(id, "approve")
+		h.svc.cfg.Authentik = working
+		if ok {
+			t.Fatalf("a aprovação devia ter falhado: %s", message)
+		}
+		h.wantStatus(id, store.SignupPending)
+	}
+	wantReject := func(id string, doubt bool) {
+		t.Helper()
+		message := h.must(id, "reject")
+		if strings.Contains(message, store.SignupAccessDoubt) != doubt || strings.Contains(h.lastEdit(), accessWarning) != doubt {
+			t.Fatalf("reprovar, dúvida %v: %s / %s", doubt, message, h.lastEdit())
+		}
+		h.wantStatus(id, store.SignupRejected)
+	}
+
+	// Falha sem dúvida nenhuma.
+	id := h.signup("ana")
+	failApprove(id)
+	wantReject(id, false)
+
+	// Solto pelo notificador, e outra aprovação falha duas vezes.
+	id = h.signup("bia")
+	h.stick(id)
+	h.svc.releaseOne(t.Context(), h.get(id))
+	failApprove(id)
+	failApprove(id)
+	if text := h.lastEdit(); strings.Count(text, store.SignupAccessDoubt) != 1 {
+		t.Fatalf("a dúvida devia aparecer uma vez: %s", text)
+	}
+	wantReject(id, true)
+
+	// Retomado por um clique antes de o notificador soltar.
+	id = h.signup("caio")
+	h.stick(id)
+	failApprove(id)
+	wantReject(id, true)
+
+	// O Authentik pôs a conta no grupo, e a resposta se perdeu.
+	id = h.signup("davi")
+	h.ak.loseAddUser = true
+	if ok, message := h.decide(id, "approve"); ok {
+		t.Fatalf("a resposta perdida devia falhar: %s", message)
+	}
+	wantReject(id, true)
+
+	// Aprovado depois da dúvida: ela não sobra.
+	id = h.signup("eva")
+	h.stick(id)
+	h.svc.releaseOne(t.Context(), h.get(id))
+	h.must(id, "approve")
+	if req := h.wantStatus(id, store.SignupApproved); accessDoubtful(req) {
+		t.Fatalf("aprovado com dúvida: %s", *req.Failure)
+	}
+
+	// No modo convite, reprovar ou cancelar direto o pedido preso.
+	h.svc.cfg.Mode = SignupModeInvite
+	id = h.signup("fabio")
+	h.stick(id)
+	wantReject(id, true)
+	id = h.invited("gil")
+	h.stick(id)
+	h.must(id, "cancel")
+	wantReject(id, true)
+}
+
+// O prazo do clique acaba com a conta já criada: a aprovação é gravada.
+func TestSignupLegacyApprovalOutlivesClick(t *testing.T) {
+	h := newInviteHarness(t)
+	h.svc.cfg.Mode = SignupModeLegacy
+	id := h.signup("ana")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h.ak.during("POST /core/users/1/recovery_email/", cancel)
+	if ok, message := h.svc.approve(ctx, id, "@apolonio"); !ok || ctx.Err() == nil {
+		t.Fatalf("aprovar com o prazo no fim: %v %s (contexto: %v)", ok, message, ctx.Err())
+	}
+	h.wantStatus(id, store.SignupApproved)
+}
+
+// Uma decisão tomada enquanto a mensagem do pedido pendente é refeita não
+// fica escondida pela edição atrasada.
+func TestSignupRefreshDuringDecision(t *testing.T) {
+	h := newInviteHarness(t)
+	id := h.signup("ana")
+	h.stick(id)
+	h.tg.onEdit = func() { h.must(id, "approve") }
+	h.svc.releaseOne(t.Context(), h.get(id))
+	h.wantStatus(id, store.SignupInvited)
+	if text := h.lastEdit(); !strings.Contains(text, "Convite enviado") || !strings.Contains(h.lastButtons(), signupCancelData+id) {
+		t.Fatalf("mensagem atrasada por cima da nova: %s %s", text, h.lastButtons())
+	}
+}
+
+// Reprovar depois do aviso da conta: o aviso fica como dado mesmo que o
+// notificador o solte no meio, e vale também com a conta já apagada.
+func TestSignupRejectKeepsAlert(t *testing.T) {
+	h := newInviteHarness(t)
+	alerted := func(name string) (string, store.SignupRequest) {
+		t.Helper()
+		id := h.invited(name)
+		inv := h.ak.open(t, invitationName(id))
+		h.must(id, "cancel")
+		h.ak.finish(t, inv)
+		claimed, err := h.db.Signups.ClaimLateAlert(t.Context(), h.get(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id, claimed
+	}
+
+	id, claimed := alerted("ana")
+	release := func() {
+		if err := h.db.Signups.ReleaseLateAlert(context.Background(), claimed); err != nil {
+			t.Error(err)
+		}
+	}
+	h.ak.during("GET /stages/invitation/invitations/", release)
+	if message := h.must(id, "reject"); !strings.Contains(message, "não foi alterada") {
+		t.Fatalf("reprovar com o aviso solto no meio: %s", message)
+	}
+	release()
+	if req := h.wantStatus(id, store.SignupRejected); req.InvitationAlertedAt == nil {
+		t.Fatalf("o aviso se perdeu: %+v", req)
+	}
+
+	// Solto com a validade ainda gravada: a conta nasce, o grupo é avisado e
+	// ela é apagada pela UI. Não sobra link a acompanhar.
+	id = h.invited("bia")
+	h.stick(id)
+	h.svc.releaseOne(t.Context(), h.get(id))
+	h.ak.accept(t, invitationName(id))
+	h.poll(0)
+	if req := h.wantStatus(id, store.SignupPending); req.InvitationAlertedAt == nil || req.InvitationExpiresAt == nil {
+		t.Fatalf("pendente avisado com validade: %+v", req)
+	}
+	if line := h.svc.pendingLine(h.get(id)); !strings.Contains(line, "já criou a conta") || strings.Contains(line, "ainda valendo") {
+		t.Fatalf("mensagem do pendente avisado: %s", line)
+	}
+	h.ak.mu.Lock()
+	h.ak.users = h.ak.users[:len(h.ak.users)-1]
+	h.ak.mu.Unlock()
+	h.must(id, "reject")
+	if req := h.wantStatus(id, store.SignupRejected); req.InvitationAlertedAt == nil || req.InvitationWatchUntil != nil {
+		t.Fatalf("reprovar com a conta apagada: %+v", req)
+	}
+	if text := h.lastEdit(); !strings.Contains(text, "se ainda existir") {
+		t.Fatalf("mensagem com a conta apagada: %s", text)
 	}
 }

@@ -85,12 +85,21 @@ type fakeTelegram struct {
 	sent   []map[string]any
 	edited []map[string]any
 	fail   bool
+	// onEdit roda uma vez, antes de atender a próxima edição: é a decisão
+	// tomada enquanto a edição está a caminho.
+	onEdit func()
 }
 
 func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var body map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	f.mu.Lock()
+	if hook := f.onEdit; hook != nil && strings.HasSuffix(r.URL.Path, "/editMessageText") {
+		f.onEdit = nil
+		f.mu.Unlock()
+		hook()
+		f.mu.Lock()
+	}
 	defer f.mu.Unlock()
 	if !strings.HasPrefix(r.URL.Path, "/botTOKEN/") {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -146,6 +155,9 @@ type fakeAuthentik struct {
 	// resposta. requests conta as chamadas à API.
 	loseCreate bool
 	requests   int
+	// loseAddUser põe a próxima conta no grupo e derruba a conexão antes da
+	// resposta.
+	loseAddUser bool
 	// refuseCreate, se não for zero, é o status com que a criação de convite
 	// é recusada.
 	refuseCreate int
@@ -346,6 +358,10 @@ func (f *fakeAuthentik) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.members[body.PK] = true
+		if f.loseAddUser {
+			f.loseAddUser = false
+			panic(http.ErrAbortHandler)
+		}
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/recovery_email/"):
 		var body struct {

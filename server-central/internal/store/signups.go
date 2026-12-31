@@ -28,6 +28,20 @@ const (
 // aprovação). As chamadas ao Authentik levam segundos.
 const signupApprovalStale = 5 * time.Minute
 
+// SignupAccessDoubt é o trecho de failure que marca o pedido cuja conta pode
+// já ter entrado no grupo sem a aprovação ser concluída. Fica no pedido até
+// ele ser aprovado ou convidado, mesmo que outra tentativa falhe por outro
+// motivo.
+const SignupAccessDoubt = "a conta pode já estar em ffcom-users"
+
+// SignupInterrupted é o motivo do pedido cuja decisão ficou presa em
+// approving. Não dá para saber até onde ela foi.
+const SignupInterrupted = "a decisão anterior foi interrompida antes de terminar; " + SignupAccessDoubt
+
+// markInterrupted é o trecho de SET de quem retoma uma reserva esquecida
+// antes de o notificador a soltar (parâmetro %s, com SignupInterrupted).
+const markInterrupted = `failure = CASE WHEN status = 'approving' THEN %s::text ELSE failure END`
+
 // SignupRequest é um pedido de cadastro feito pela home page.
 type SignupRequest struct {
 	ID       string
@@ -220,10 +234,10 @@ func (s *SignupStore) ClaimResend(ctx context.Context, id, decidedBy string) (Si
 func (s *SignupStore) claim(ctx context.Context, id, decidedBy string, from ...string) (SignupRequest, error) {
 	query := `
 		UPDATE signup_requests
-		SET status = 'approving', decided_by = $2, updated_at = now()
+		SET status = 'approving', decided_by = $2, updated_at = now(), ` + fmt.Sprintf(markInterrupted, "$5") + `
 		WHERE id = $1 AND (status = ANY($4) OR (status = 'approving' AND updated_at < now() - $3::interval))
 		RETURNING ` + signupColumns
-	req, err := scanSignup(s.pool.QueryRow(ctx, query, id, decidedBy, fmt.Sprintf("%d seconds", int(signupApprovalStale.Seconds())), from))
+	req, err := scanSignup(s.pool.QueryRow(ctx, query, id, decidedBy, fmt.Sprintf("%d seconds", int(signupApprovalStale.Seconds())), from, SignupInterrupted))
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return SignupRequest{}, fmt.Errorf("signups: reservar aprovação: %w", err)
 	}
@@ -275,9 +289,9 @@ func (s *SignupStore) ReleaseApproval(ctx context.Context, cur SignupRequest, fa
 // aprovou. Quem reserva precisa terminar com Reject, ReopenInvited,
 // FinishApproval ou RestoreDecision.
 func (s *SignupStore) ClaimDecision(ctx context.Context, cur SignupRequest) (SignupRequest, error) {
-	return s.transition(ctx, "reservar decisão", cur, `status = 'approving', updated_at = now()`,
+	return s.transition(ctx, "reservar decisão", cur, `status = 'approving', updated_at = now(), `+fmt.Sprintf(markInterrupted, "$6"),
 		`status IN ('pending', 'invited', 'expired') OR (status = 'approving' AND updated_at < now() - $5::interval)`,
-		fmt.Sprintf("%d seconds", int(signupApprovalStale.Seconds())))
+		fmt.Sprintf("%d seconds", int(signupApprovalStale.Seconds())), SignupInterrupted)
 }
 
 // RestoreDecision desfaz ClaimDecision, devolvendo o pedido ao status em que
@@ -303,11 +317,19 @@ func (s *SignupStore) FinishApproval(ctx context.Context, cur SignupRequest, aut
 
 // Reject reprova o pedido cur: pendente que nunca teve convite, ou reservado
 // por ClaimDecision, com o convite já apagado. watchUntil é até quando
-// acompanhar o link que já podia estar aberto (nil se não estava).
+// acompanhar o link que já podia estar aberto (nil se não estava). Se cur já
+// tinha o aviso da conta, quem reprovou decidiu sabendo dela, e o aviso fica
+// como dado mesmo que o notificador o solte no meio (o Telegram falhou); por
+// isso a hora é nova, para ReleaseLateAlert não a reconhecer.
 func (s *SignupStore) Reject(ctx context.Context, cur SignupRequest, decidedBy string, watchUntil *time.Time) (SignupRequest, error) {
 	return s.transition(ctx, "reprovar", cur,
-		`status = 'rejected', decided_by = $6, decided_at = now(), updated_at = now(), `+watchInvitation,
-		`status IN ('pending', 'approving')`, watchUntil, decidedBy)
+		`status = 'rejected', decided_by = $6, decided_at = now(), updated_at = now(),
+			invitation_watch_until = GREATEST(invitation_watch_until, $5::timestamptz),
+			invitation_alerted_at = CASE
+				WHEN $5::timestamptz IS NOT NULL THEN NULL
+				WHEN $7::boolean THEN now()
+				ELSE invitation_alerted_at END`,
+		`status IN ('pending', 'approving')`, watchUntil, decidedBy, cur.InvitationAlertedAt != nil)
 }
 
 // newInvitation é o trecho de SET que zera o aviso de conta já dado: ele era
