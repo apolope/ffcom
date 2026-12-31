@@ -2,10 +2,14 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -125,6 +129,153 @@ type fakeAuthentik struct {
 	// patches conta as tentativas de alterar um usuário, que a role da
 	// conta de serviço não permite (o fake responde 403, como o Authentik).
 	patches int
+	// invitations são os convites existentes (modo convite); invitesCreated
+	// e invitesDeleted contam as chamadas. inviteFlow é o pk do flow aceito.
+	invitations    []fakeInvitation
+	invitesCreated int
+	invitesDeleted int
+	inviteFlow     string
+	// goneForbidden faz o DELETE de convite que não existe mais responder
+	// 403 em vez de 404, e
+	// goneForbiddenHits conta essas respostas. deleteForbidden responde 403
+	// também ao DELETE de convite que existe.
+	goneForbidden     bool
+	goneForbiddenHits int
+	deleteForbidden   bool
+	// loseCreate cria o próximo convite e derruba a conexão antes da
+	// resposta. requests conta as chamadas à API.
+	loseCreate bool
+	requests   int
+	// hook roda uma vez, antes de atender a próxima chamada que comece com
+	// hookOn ("DELETE /stages/"): é o clique concorrente dos testes.
+	hookOn string
+	hook   func()
+}
+
+// during arma hook para rodar no meio da próxima chamada que comece com on.
+func (f *fakeAuthentik) during(on string, hook func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hookOn, f.hook = on, hook
+}
+
+func (f *fakeAuthentik) runHook(call string) {
+	f.mu.Lock()
+	hook := f.hook
+	if hook == nil || !strings.HasPrefix(call, f.hookOn) {
+		f.mu.Unlock()
+		return
+	}
+	f.hook = nil
+	f.mu.Unlock()
+	hook()
+}
+
+// open faz o papel da pessoa abrindo o link sem terminar o flow: o convite
+// de uso único some, e nenhuma conta é criada até finish.
+func (f *fakeAuthentik) open(t *testing.T, name string) fakeInvitation {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, inv := range f.invitations {
+		if inv.Name == name {
+			f.invitations = append(f.invitations[:i], f.invitations[i+1:]...)
+			return inv
+		}
+	}
+	t.Fatalf("convite %s não existe", name)
+	return fakeInvitation{}
+}
+
+// finish faz o papel da pessoa que abriu o link de inv e agora define a
+// senha: o flow cria a conta com o fixed_data, já em ffcom-users.
+func (f *fakeAuthentik) finish(t *testing.T, inv fakeInvitation) authentik.User {
+	t.Helper()
+	if !inv.guardOK {
+		t.Fatalf("convite %s seria negado pela guarda: %s", inv.Name, inv.guardWhy)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	attrs, _ := inv.FixedData["attributes"].(map[string]any)
+	u := authentik.User{PK: int64(1000 + len(f.users)), Username: inv.FixedData["username"].(string), Email: inv.FixedData["email"].(string),
+		IsActive: true, Type: "internal", Groups: []string{"11111111-1111-1111-1111-111111111111"}, Attributes: attrs}
+	f.users = append(f.users, u)
+	f.members[u.PK] = true
+	return u
+}
+
+// fakeInvitation é um convite como o Authentik guarda. guardOK diz se ele
+// segue o contrato do convite.
+type fakeInvitation struct {
+	PK        string
+	Name      string
+	Expires   time.Time
+	FixedData map[string]any
+	guardOK   bool
+	guardWhy  string
+}
+
+// inviteGuard confere o contrato do convite: devolve o que está fora dele,
+// ou "".
+func inviteGuard(body map[string]any, flow string) string {
+	name, _ := body["name"].(string)
+	if !strings.HasPrefix(name, "ffcom-signup-") {
+		return "name sem prefixo"
+	}
+	if body["flow"] != flow {
+		return "flow errado"
+	}
+	if body["single_use"] != true {
+		return "sem single_use"
+	}
+	raw, _ := body["expires"].(string)
+	expires, err := time.Parse(time.RFC3339, raw)
+	if err != nil || expires.After(time.Now().Add(7*24*time.Hour+5*time.Minute)) {
+		return "expires inválido: " + raw
+	}
+	only := func(m map[string]any, keys ...string) bool {
+		for k := range m {
+			found := false
+			for _, want := range keys {
+				found = found || k == want
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+	data, _ := body["fixed_data"].(map[string]any)
+	if !only(data, "email", "name", "username", "attributes") || data["email"] == nil || data["username"] == nil {
+		return "fixed_data fora do contrato"
+	}
+	attrs, _ := data["attributes"].(map[string]any)
+	if !only(attrs, "ffcom_signup_request", "settings") || attrs["ffcom_signup_request"] == nil {
+		return "attributes fora do contrato"
+	}
+	if settings, ok := attrs["settings"].(map[string]any); ok && !only(settings, "locale") {
+		return "settings fora do contrato"
+	}
+	return ""
+}
+
+// invitation devolve o convite chamado name, se existir.
+func (f *fakeAuthentik) invitation(name string) (fakeInvitation, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, inv := range f.invitations {
+		if inv.Name == name {
+			return inv, true
+		}
+	}
+	return fakeInvitation{}, false
+}
+
+// accept faz o papel da pessoa abrindo o link e definindo a senha em
+// seguida.
+func (f *fakeAuthentik) accept(t *testing.T, name string) authentik.User {
+	t.Helper()
+	return f.finish(t, f.open(t, name))
 }
 
 // userIndex devolve a posição do usuário pk em f.users, ou -1.
@@ -150,8 +301,10 @@ func (f *fakeAuthentik) locale(pk int64) string {
 }
 
 func (f *fakeAuthentik) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.runHook(r.Method + " " + strings.TrimPrefix(r.URL.Path, "/api/v3"))
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.requests++
 	if r.Header.Get("Authorization") != "Bearer ak-token" {
 		w.WriteHeader(http.StatusForbidden)
 		return
@@ -212,6 +365,55 @@ func (f *fakeAuthentik) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// A role ffcom-signup não tem change_user.
 		f.patches++
 		w.WriteHeader(http.StatusForbidden)
+	case r.Method == http.MethodPost && path == "/stages/invitation/invitations/":
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		expires, _ := time.Parse(time.RFC3339, fmt.Sprint(body["expires"]))
+		data, _ := body["fixed_data"].(map[string]any)
+		f.invitesCreated++
+		why := inviteGuard(body, f.inviteFlow)
+		inv := fakeInvitation{PK: fmt.Sprintf("00000000-0000-4000-8000-%012d", f.invitesCreated), Name: fmt.Sprint(body["name"]),
+			Expires: expires, FixedData: data, guardOK: why == "", guardWhy: why}
+		f.invitations = append(f.invitations, inv)
+		if f.loseCreate {
+			f.loseCreate = false
+			panic(http.ErrAbortHandler)
+		}
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{"pk": inv.PK, "name": inv.Name, "expires": inv.Expires, "fixed_data": data})
+	case r.Method == http.MethodGet && path == "/stages/invitation/invitations/":
+		// Como o Authentik: vencidos ficam fora da lista.
+		results := []map[string]any{}
+		for _, inv := range f.invitations {
+			if (r.URL.Query().Get("name") == "" || inv.Name == r.URL.Query().Get("name")) && inv.Expires.After(time.Now()) {
+				results = append(results, map[string]any{"pk": inv.PK, "name": inv.Name, "expires": inv.Expires})
+			}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"results": results})
+	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/stages/invitation/invitations/"):
+		pk := strings.Trim(strings.TrimPrefix(path, "/stages/invitation/invitations/"), "/")
+		for i, inv := range f.invitations {
+			if inv.PK == pk && f.deleteForbidden {
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, `{"detail":"You do not have permission to perform this action."}`)
+				return
+			}
+			if inv.PK == pk {
+				f.invitations = append(f.invitations[:i], f.invitations[i+1:]...)
+				f.invitesDeleted++
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		// O Authentik pode responder 403 em vez de 404 ao convite que sumiu.
+		if f.goneForbidden {
+			f.goneForbiddenHits++
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"detail":"You do not have permission to perform this action."}`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"detail":"Not found."}`)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
@@ -559,6 +761,11 @@ func TestSignupEndToEnd(t *testing.T) {
 			t.Errorf("disponibilidade de %s: %v %q, esperava %q", username, ok, code, want)
 		}
 	}
+
+	// Modo legacy (o padrão, Mode vazio): nenhum convite foi criado.
+	if ak.invitesCreated != 0 {
+		t.Fatalf("modo legacy criou %d convites", ak.invitesCreated)
+	}
 }
 
 // errorCode lê o code de uma resposta de erro no formato de apierr.
@@ -591,5 +798,419 @@ func TestSendRecoveryEmailDefaultLanguage(t *testing.T) {
 	}
 	if len(ak.recoveryLang) != 2 || ak.recoveryLang[0] != "pt-BR" || ak.recoveryLang[1] != "en" {
 		t.Fatalf("Accept-Language: %v", ak.recoveryLang)
+	}
+}
+
+// O convite sai no formato do contrato. Não precisa de banco.
+func TestCreateInvitationContract(t *testing.T) {
+	ak := &fakeAuthentik{members: map[int64]bool{}, inviteFlow: "f1f1f1f1-0000-4000-8000-000000000001"}
+	akSrv := httptest.NewServer(ak)
+	t.Cleanup(akSrv.Close)
+	client := authentik.New(akSrv.URL, "ak-token")
+
+	expires := time.Now().Add(authentik.MaxInvitationValidity).Truncate(time.Second)
+	inv, err := client.CreateInvitation(t.Context(), authentik.NewInvitation{
+		Name: "ffcom-signup-abc", Flow: ak.inviteFlow, Expires: expires,
+		Email: "m@x.com", Username: "maria", DisplayName: "Mari", SignupRequest: "abc", Locale: "en",
+	})
+	if err != nil || inv.PK == "" || inv.Expires == nil || !inv.Expires.Equal(expires) {
+		t.Fatalf("criar convite: %+v %v", inv, err)
+	}
+	got, _ := ak.invitation("ffcom-signup-abc")
+	if !got.guardOK {
+		t.Fatalf("guarda negaria: %s", got.guardWhy)
+	}
+	want := `{"attributes":{"ffcom_signup_request":"abc","settings":{"locale":"en"}},"email":"m@x.com","name":"Mari","username":"maria"}`
+	if raw, _ := json.Marshal(got.FixedData); string(raw) != want {
+		t.Fatalf("fixed_data:\n got %s\nwant %s", raw, want)
+	}
+	// Sem idioma, settings fica de fora (o e-mail sai em pt-BR).
+	n := authentik.NewInvitation{Email: "m@x.com", Username: "maria", SignupRequest: "abc"}
+	if raw, _ := json.Marshal(n.FixedData()); string(raw) != `{"attributes":{"ffcom_signup_request":"abc"},"email":"m@x.com","username":"maria"}` {
+		t.Fatalf("fixed_data sem idioma: %s", raw)
+	}
+
+	if found, err := client.FindInvitationByName(t.Context(), "ffcom-signup-abc"); err != nil || found == nil || found.PK != inv.PK {
+		t.Fatalf("procurar convite: %+v %v", found, err)
+	}
+	if found, err := client.FindInvitationByName(t.Context(), "ffcom-signup-outro"); err != nil || found != nil {
+		t.Fatalf("convite inexistente: %+v %v", found, err)
+	}
+	// 403 com o convite ainda na lista é falta de permissão de verdade.
+	ak.deleteForbidden = true
+	deleted, err := client.DeleteInvitation(t.Context(), inv.PK, inv.Name)
+	if deleted || !errors.Is(err, authentik.ErrForbidden) {
+		t.Fatalf("403 com o convite existindo deveria ser erro: %v %v", deleted, err)
+	}
+	if strings.Contains(err.Error(), inv.PK) {
+		t.Fatal("o token do convite foi para a mensagem de erro")
+	}
+	ak.deleteForbidden = false
+	if deleted, err := client.DeleteInvitation(t.Context(), inv.PK, inv.Name); err != nil || !deleted {
+		t.Fatalf("apagar convite: %v %v", deleted, err)
+	}
+	// Apagar de novo (convite usado ou vencido) não é erro, responda o
+	// Authentik 404 ou 403, mas quem
+	// chama fica sabendo que ele já não existia.
+	if deleted, err := client.DeleteInvitation(t.Context(), inv.PK, inv.Name); err != nil || deleted {
+		t.Fatalf("apagar convite que já sumiu (404): %v %v", deleted, err)
+	}
+	ak.goneForbidden = true
+	logged := captureLog(t)
+	if deleted, err := client.DeleteInvitation(t.Context(), inv.PK, inv.Name); err != nil || deleted || ak.goneForbiddenHits != 1 {
+		t.Fatalf("apagar convite que já sumiu (403): %v %v, %d respostas 403", deleted, err, ak.goneForbiddenHits)
+	}
+	if out := logged(); !strings.Contains(out, "403 e fora da lista") || strings.Contains(out, inv.PK) || strings.Contains(out, "m@x.com") {
+		t.Fatalf("log do 403 fora da lista: %q", out)
+	}
+	// O convite sumiu, mas outro com o mesmo nome existe (Reenviar): o 403
+	// do velho também quer dizer que ele já foi apagado.
+	other, err := client.CreateInvitation(t.Context(), authentik.NewInvitation{
+		Name: "ffcom-signup-abc", Flow: ak.inviteFlow, Expires: expires, Email: "m@x.com", Username: "maria", SignupRequest: "abc",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted, err := client.DeleteInvitation(t.Context(), inv.PK, inv.Name); err != nil || deleted {
+		t.Fatalf("apagar convite velho com um novo de mesmo nome: %v %v", deleted, err)
+	}
+	if found, _ := client.FindInvitationByName(t.Context(), "ffcom-signup-abc"); found == nil || found.PK != other.PK {
+		t.Fatalf("o convite novo não deveria ter sido apagado: %+v", found)
+	}
+	if deleted, err := client.DeleteInvitation(t.Context(), other.PK, other.Name); err != nil || !deleted {
+		t.Fatalf("apagar convite novo: %v %v", deleted, err)
+	}
+	ak.goneForbidden = false
+	// Nome sem o prefixo nem chega ao Authentik.
+	if _, err := client.CreateInvitation(t.Context(), authentik.NewInvitation{Name: "outro", Flow: ak.inviteFlow, Expires: expires}); err == nil || ak.invitesCreated != 2 {
+		t.Fatalf("nome sem prefixo: %v, %d criados", err, ak.invitesCreated)
+	}
+}
+
+// captureLog desvia o log do processo e devolve uma função que o lê e
+// restaura.
+func captureLog(t *testing.T) func() string {
+	t.Helper()
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	restore := func() string {
+		log.SetOutput(os.Stderr)
+		return buf.String()
+	}
+	t.Cleanup(func() { restore() })
+	return restore
+}
+
+// Falha de rede na busca por e-mail não leva o e-mail para o log, mas diz a
+// causa.
+func TestAuthentikNetworkErrorHidesEmail(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	_, err := authentik.New(srv.URL, "ak-token").FindByEmail(t.Context(), "maria@exemplo.com")
+	if err == nil || strings.Contains(err.Error(), "maria") || strings.Contains(err.Error(), "exemplo.com") {
+		t.Fatalf("erro de rede da busca: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := authentik.New(srv.URL, "ak-token").FindByEmail(ctx, "maria@exemplo.com"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a causa do erro de rede se perdeu: %v", err)
+	}
+}
+
+func TestSignupInviteMode(t *testing.T) {
+	db := openTestStore(t)
+
+	tg := &fakeTelegram{}
+	tgSrv := httptest.NewServer(tg)
+	t.Cleanup(tgSrv.Close)
+	// DELETE de convite que já sumiu responde 403.
+	ak := &fakeAuthentik{members: map[int64]bool{}, inviteFlow: "f1f1f1f1-0000-4000-8000-000000000001", goneForbidden: true}
+	akSrv := httptest.NewServer(ak)
+	t.Cleanup(akSrv.Close)
+
+	cfg := SignupConfig{
+		Telegram:       telegram.New("TOKEN", "-100123", 42).WithBaseURL(tgSrv.URL),
+		Authentik:      authentik.New(akSrv.URL, "ak-token"),
+		Mode:           SignupModeInvite,
+		InviteFlow:     ak.inviteFlow,
+		InviteValidity: 7 * 24 * time.Hour,
+		UsersGroup:     "ffcom-users",
+		DecisionSecret: "segredo",
+		MaxPerIPPerDay: 1000,
+		MaxPerHour:     1000,
+	}
+	public := http.NewServeMux()
+	public.Handle("POST /api/signup-requests", handleCreateSignup(db, cfg))
+	internal := NewInternalHandler(db, IdeasConfig{}, cfg)
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000_000)
+	signup := func(name, language string) string {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]any{
+			"fullName": "Maria da Silva", "username": name + suffix, "email": name + suffix + "@exemplo.com",
+			"nickname": "Mari", "reason": "Um amigo me chamou para o servidor", "language": language,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/signup-requests", bytes.NewReader(raw))
+		req.Header.Set("X-Forwarded-For", "inv-"+suffix)
+		rec := httptest.NewRecorder()
+		public.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("cadastro %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		data := tg.sent[len(tg.sent)-1]["reply_markup"].(map[string]any)["inline_keyboard"].([]any)[0].([]any)[0].(map[string]any)["callback_data"].(string)
+		return data[strings.LastIndex(data, ":")+1:]
+	}
+	decide := func(id, decision string) map[string]any {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]string{"decision": decision, "by": "@apolonio"})
+		req := httptest.NewRequest(http.MethodPost, "/internal/signup-requests/"+id+"/decision", bytes.NewReader(raw))
+		req.Header.Set("X-FFCom-Secret", "segredo")
+		rec := httptest.NewRecorder()
+		internal.ServeHTTP(rec, req)
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("decisão %s: %d %s", decision, rec.Code, rec.Body.String())
+		}
+		return out
+	}
+	get := func(id string) store.SignupRequest {
+		t.Helper()
+		req, err := db.Signups.Get(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+	// lastEdit devolve o texto e o callback_data dos botões da última edição.
+	lastEdit := func() (string, []string) {
+		t.Helper()
+		tg.mu.Lock()
+		defer tg.mu.Unlock()
+		msg := tg.edited[len(tg.edited)-1]
+		var data []string
+		if markup, ok := msg["reply_markup"].(map[string]any); ok {
+			for _, b := range markup["inline_keyboard"].([]any)[0].([]any) {
+				data = append(data, b.(map[string]any)["callback_data"].(string))
+			}
+		}
+		return msg["text"].(string), data
+	}
+	poller := newSignupService(db, cfg)
+
+	// Aprovar conta nova cria o convite no formato do contrato, sem criar
+	// usuário, e a mensagem ganha Reenviar e Cancelar convite.
+	idA := signup("ana", "en")
+	if out := decide(idA, "approve"); out["ok"] != true || out["message"] != "Convite enviado" {
+		t.Fatalf("aprovar no modo convite: %v", out)
+	}
+	invA, ok := ak.invitation("ffcom-signup-" + idA)
+	if !ok || !invA.guardOK || len(ak.users) != 0 {
+		t.Fatalf("convite A: %+v (guarda: %s), %d usuários", invA, invA.guardWhy, len(ak.users))
+	}
+	wantData := fmt.Sprintf(`{"attributes":{"ffcom_signup_request":%q,"settings":{"locale":"en"}},"email":"ana%s@exemplo.com","name":"Mari","username":"ana%s"}`, idA, suffix, suffix)
+	if raw, _ := json.Marshal(invA.FixedData); string(raw) != wantData {
+		t.Fatalf("fixed_data:\n got %s\nwant %s", raw, wantData)
+	}
+	if left := time.Until(invA.Expires); left < 7*24*time.Hour-time.Minute || left > 7*24*time.Hour {
+		t.Fatalf("validade do convite: %v", left)
+	}
+	reqA := get(idA)
+	if reqA.Status != store.SignupInvited || reqA.InvitationUUID == nil || *reqA.InvitationUUID != invA.PK || reqA.InvitationExpiresAt == nil {
+		t.Fatalf("pedido A depois do convite: %+v", reqA)
+	}
+	text, data := lastEdit()
+	if !strings.Contains(text, "Convite enviado para ana"+suffix+"@exemplo.com") || !strings.Contains(text, "vale até") ||
+		len(data) != 2 || data[0] != "ffcom-signup:resend:"+idA || data[1] != "ffcom-signup:cancel:"+idA {
+		t.Fatalf("mensagem do convite: %s %v", text, data)
+	}
+	if strings.Contains(text, invA.PK) {
+		t.Fatal("o token do convite foi para o Telegram")
+	}
+	for _, d := range data {
+		if len(d) > 64 {
+			t.Fatalf("callback_data passa de 64 bytes: %s", d)
+		}
+	}
+	// Pedido novo com o e-mail convidado: conflito explicando.
+	raw, _ := json.Marshal(map[string]any{"fullName": "Ana", "username": "ana2" + suffix, "email": "ana" + suffix + "@exemplo.com",
+		"nickname": "Ana", "reason": "Um amigo me chamou para o servidor"})
+	rec := httptest.NewRecorder()
+	public.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/signup-requests", bytes.NewReader(raw)))
+	if rec.Code != http.StatusConflict || errorCode(t, rec) != "signup.email_invited" {
+		t.Fatalf("pedido com e-mail convidado: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Polling antes de a pessoa aceitar: nada muda.
+	poller.pollInvitations(t.Context())
+	if get(idA).Status != store.SignupInvited {
+		t.Fatal("polling mudou pedido sem conta")
+	}
+	// A pessoa define a senha: o polling acha a conta pelo atributo e conclui.
+	user := ak.accept(t, "ffcom-signup-"+idA)
+	poller.pollInvitations(t.Context())
+	reqA = get(idA)
+	if reqA.Status != store.SignupApproved || reqA.AuthentikUserPK == nil || *reqA.AuthentikUserPK != user.PK || reqA.LinkedExisting {
+		t.Fatalf("pedido A depois do aceite: %+v", reqA)
+	}
+	if text, data := lastEdit(); !strings.Contains(text, "criada pelo convite") || data != nil {
+		t.Fatalf("mensagem do aceite: %s %v", text, data)
+	}
+
+	// Retentativa (o processo caiu depois de criar o convite e antes de
+	// gravar): o convite com o nome do pedido é reaproveitado, sem duplicar.
+	idB := signup("bruno", "pt-BR")
+	reqB := get(idB)
+	if _, err := cfg.Authentik.CreateInvitation(t.Context(), authentik.NewInvitation{
+		Name: "ffcom-signup-" + idB, Flow: cfg.InviteFlow, Expires: time.Now().Add(24 * time.Hour),
+		Email: reqB.Email, Username: reqB.Username, SignupRequest: idB,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	created := ak.invitesCreated
+	if out := decide(idB, "approve"); out["ok"] != true {
+		t.Fatalf("aprovar B: %v", out)
+	}
+	invB, _ := ak.invitation("ffcom-signup-" + idB)
+	if ak.invitesCreated != created || *get(idB).InvitationUUID != invB.PK {
+		t.Fatalf("retentativa duplicou o convite: %d criados (antes %d)", ak.invitesCreated, created)
+	}
+
+	// Nome de usuário tomado no meio do caminho: o convite é apagado, o
+	// pedido volta a pendente com o motivo e os botões de aprovar/reprovar.
+	ak.mu.Lock()
+	ak.users = append(ak.users, authentik.User{PK: 500, Username: "bruno" + suffix, Email: "outra@exemplo.com", IsActive: true, Type: "internal"})
+	ak.mu.Unlock()
+	poller.pollInvitations(t.Context())
+	reqB = get(idB)
+	if reqB.Status != store.SignupPending || reqB.Failure == nil || !strings.Contains(*reqB.Failure, "tomado") || reqB.InvitationUUID != nil {
+		t.Fatalf("pedido B com o nome tomado: %+v", reqB)
+	}
+	if _, ok := ak.invitation("ffcom-signup-" + idB); ok {
+		t.Fatal("convite B não foi apagado")
+	}
+	if text, data := lastEdit(); !strings.Contains(text, "Não aprovado") || len(data) != 2 || !strings.HasPrefix(data[0], "ffcom-signup:approve:") {
+		t.Fatalf("mensagem do nome tomado: %s %v", text, data)
+	}
+	// Aprovar de novo devolve o mesmo erro de hoje, sem criar convite.
+	created = ak.invitesCreated
+	if out := decide(idB, "approve"); out["ok"] != false || !strings.Contains(out["message"].(string), "já existe") || ak.invitesCreated != created {
+		t.Fatalf("aprovar com nome tomado: %v", out)
+	}
+
+	// Expiração: passado o prazo (e a folga), o pedido vence e oferece
+	// Reenviar e Reprovar.
+	idC := signup("caio", "pt-BR")
+	if out := decide(idC, "approve"); out["ok"] != true {
+		t.Fatalf("aprovar C: %v", out)
+	}
+	oldC := *get(idC).InvitationUUID
+	// A pessoa abriu o link e não terminou: o convite sumiu, sem conta. O
+	// DELETE do convite velho no Reenviar vai dar 403.
+	ak.open(t, "ffcom-signup-"+idC)
+	poller.now = func() time.Time { return time.Now().Add(8 * 24 * time.Hour) }
+	poller.pollInvitations(t.Context())
+	poller.now = time.Now
+	if get(idC).Status != store.SignupExpired {
+		t.Fatalf("pedido C deveria vencer: %s", get(idC).Status)
+	}
+	if text, data := lastEdit(); !strings.Contains(text, "Convite vencido") || len(data) != 2 || data[0] != "ffcom-signup:resend:"+idC || data[1] != "ffcom-signup:reject:"+idC {
+		t.Fatalf("mensagem do vencido: %s %v", text, data)
+	}
+	// Reenviar: o convite velho sai e entra um novo, mesmo com o 403 do
+	// convite velho que já tinha sumido.
+	hits := ak.goneForbiddenHits
+	if out := decide(idC, "resend"); out["ok"] != true || out["message"] != "Convite reenviado" {
+		t.Fatalf("reenviar C: %v", out)
+	}
+	reqC := get(idC)
+	invC, ok := ak.invitation("ffcom-signup-" + idC)
+	if reqC.Status != store.SignupInvited || !ok || invC.PK == oldC || *reqC.InvitationUUID != invC.PK {
+		t.Fatalf("depois de reenviar: %+v %+v", reqC, invC)
+	}
+	for _, inv := range ak.invitations {
+		if inv.PK == oldC {
+			t.Fatal("convite velho de C continua no Authentik")
+		}
+	}
+	if ak.goneForbiddenHits == hits {
+		t.Fatal("reenviar não passou pelo 403 do convite que sumiu")
+	}
+	// Cancelar depois de a pessoa abrir o link (convite sumido, DELETE com
+	// 403): o pedido volta a pendente.
+	ak.open(t, "ffcom-signup-"+idC)
+	hits = ak.goneForbiddenHits
+	if out := decide(idC, "cancel"); out["ok"] != true || !strings.Contains(out["message"].(string), "pode já estar aberto") {
+		t.Fatalf("cancelar C: %v", out)
+	}
+	if _, ok := ak.invitation("ffcom-signup-" + idC); ok || get(idC).Status != store.SignupPending || ak.goneForbiddenHits == hits {
+		t.Fatalf("depois de cancelar: convite %v, status %s, 403 %d", ok, get(idC).Status, ak.goneForbiddenHits-hits)
+	}
+	if text, data := lastEdit(); !strings.Contains(text, "Convite cancelado") || !strings.Contains(text, "pode já estar aberto") || len(data) != 2 || !strings.HasPrefix(data[0], "ffcom-signup:approve:") {
+		t.Fatalf("mensagem do cancelado: %s %v", text, data)
+	}
+	// Reenviar e cancelar fora do estado certo só explicam.
+	if out := decide(idC, "resend"); out["ok"] != false || !strings.Contains(out["message"].(string), "sem convite") {
+		t.Fatalf("reenviar pendente: %v", out)
+	}
+	if out := decide(idC, "cancel"); out["ok"] != false {
+		t.Fatalf("cancelar pendente: %v", out)
+	}
+
+	// Reprovar depois de convidado: o convite é apagado antes.
+	idD := signup("davi", "")
+	if out := decide(idD, "approve"); out["ok"] != true {
+		t.Fatalf("aprovar D: %v", out)
+	}
+	if out := decide(idD, "reject"); out["ok"] != true {
+		t.Fatalf("reprovar convidado: %v", out)
+	}
+	// Reprovar depois de a pessoa abrir o link (convite sumido, DELETE com
+	// 403) reprova, mas avisa que o link pode estar aberto em vez de dizer
+	// que apagou o convite (ver TestSignupLateAcceptAlert).
+	idE := signup("eva", "")
+	if out := decide(idE, "approve"); out["ok"] != true {
+		t.Fatalf("aprovar E: %v", out)
+	}
+	ak.open(t, "ffcom-signup-"+idE)
+	hits = ak.goneForbiddenHits
+	if out := decide(idE, "reject"); out["ok"] != true || get(idE).Status != store.SignupRejected || ak.goneForbiddenHits == hits {
+		t.Fatalf("reprovar com o convite sumido: %v, status %s, 403 %d", out, get(idE).Status, ak.goneForbiddenHits-hits)
+	} else if !strings.Contains(out["message"].(string), "pode já estar aberto") || get(idE).InvitationWatchUntil == nil {
+		t.Fatalf("reprovar com o convite sumido não avisou do link aberto: %v %+v", out, get(idE))
+	}
+	if text, data := lastEdit(); !strings.Contains(text, "Reprovado") || !strings.Contains(text, "pode já estar aberto") || strings.Contains(text, "Convite apagado") || data != nil {
+		t.Fatalf("mensagem do reprovado com o link aberto: %s %v", text, data)
+	}
+	// Com o convite ainda lá e 403 de verdade, reprovar não finge que
+	// apagou: o pedido continua convidado.
+	idF := signup("fabi", "")
+	if out := decide(idF, "approve"); out["ok"] != true {
+		t.Fatalf("aprovar F: %v", out)
+	}
+	ak.deleteForbidden = true
+	if out := decide(idF, "reject"); out["ok"] != false || get(idF).Status != store.SignupInvited {
+		t.Fatalf("reprovar com 403 de verdade: %v, status %s", out, get(idF).Status)
+	}
+	ak.deleteForbidden = false
+	if out := decide(idF, "reject"); out["ok"] != true || out["message"] != "Reprovado" {
+		t.Fatalf("reprovar F: %v", out)
+	}
+	if _, ok := ak.invitation("ffcom-signup-" + idD); ok || get(idD).Status != store.SignupRejected {
+		t.Fatalf("depois de reprovar: convite %v, status %s", ok, get(idD).Status)
+	}
+	if text, data := lastEdit(); !strings.Contains(text, "Reprovado") || !strings.Contains(text, "Convite apagado") || data != nil {
+		t.Fatalf("mensagem do reprovado: %s %v", text, data)
+	}
+
+	// Nenhum usuário foi criado pela API nem houve e-mail de recuperação.
+	if len(ak.recovery) != 0 {
+		t.Fatalf("modo convite mandou %d e-mails de recuperação", len(ak.recovery))
+	}
+	for _, u := range ak.users {
+		if u.PK < 500 {
+			t.Fatalf("usuário criado pela API no modo convite: %+v", u)
+		}
 	}
 }

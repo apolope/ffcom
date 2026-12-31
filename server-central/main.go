@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -158,14 +159,32 @@ func ideasConfigFromEnv() httpapi.IdeasConfig {
 
 // signupConfigFromEnv lê a configuração dos pedidos de cadastro da home.
 // Sem TELEGRAM_BOT_TOKEN o cadastro fica desligado (a rota responde 503);
-// com ele, o chat, o token do Authentik, o stage do e-mail de senha e o
-// segredo das decisões são obrigatórios.
+// com ele, o chat, o token do Authentik e o segredo das decisões são
+// obrigatórios, e mais o stage do e-mail de senha (SIGNUP_MODE=legacy, o
+// padrão) ou o pk do flow do convite (SIGNUP_MODE=invite).
 func signupConfigFromEnv() httpapi.SignupConfig {
 	cfg := httpapi.SignupConfig{
 		UsersGroup:            os.Getenv("SIGNUP_USERS_GROUP"),
 		RecoveryTokenDuration: os.Getenv("SIGNUP_RECOVERY_TOKEN_DURATION"),
 		MaxPerIPPerDay:        envInt("SIGNUP_MAX_PER_IP_PER_DAY", 3),
 		MaxPerHour:            envInt("SIGNUP_MAX_PER_HOUR", 20),
+	}
+	switch mode := os.Getenv("SIGNUP_MODE"); mode {
+	case "", httpapi.SignupModeLegacy:
+		cfg.Mode = httpapi.SignupModeLegacy
+	case httpapi.SignupModeInvite:
+		cfg.Mode = httpapi.SignupModeInvite
+	default:
+		log.Fatalf("server-central: SIGNUP_MODE inválido (%q): use legacy ou invite", mode)
+	}
+	// O convite vale no máximo 7 dias.
+	inviteDays := envInt("AUTHENTIK_INVITE_DAYS", 7)
+	if inviteDays > 7 {
+		log.Fatalf("server-central: AUTHENTIK_INVITE_DAYS acima de 7 (%d)", inviteDays)
+	}
+	cfg.InviteValidity = time.Duration(inviteDays) * 24 * time.Hour
+	if cfg.Mode == httpapi.SignupModeInvite {
+		log.Printf("server-central: cadastro no modo convite (validade %d dias)", inviteDays)
 	}
 	if cfg.UsersGroup == "" {
 		cfg.UsersGroup = "ffcom-users"
@@ -183,10 +202,22 @@ func signupConfigFromEnv() httpapi.SignupConfig {
 	}
 	cfg.Telegram = telegram.New(token, requireEnv("TELEGRAM_CHAT_ID"), threadID)
 	cfg.Authentik = authentik.New(requireEnv("AUTHENTIK_URL"), requireEnv("AUTHENTIK_API_TOKEN"))
-	cfg.RecoveryEmailStage = requireEnv("AUTHENTIK_RECOVERY_EMAIL_STAGE")
+	if cfg.Mode == httpapi.SignupModeInvite {
+		// O pk, não o slug: é o que a API de convites recebe.
+		cfg.InviteFlow = strings.ToLower(requireEnv("AUTHENTIK_INVITE_FLOW"))
+		if !uuidLike.MatchString(cfg.InviteFlow) {
+			log.Fatalf("server-central: AUTHENTIK_INVITE_FLOW precisa ser o pk (uuid) do flow do convite")
+		}
+		cfg.RecoveryEmailStage = os.Getenv("AUTHENTIK_RECOVERY_EMAIL_STAGE")
+	} else {
+		cfg.RecoveryEmailStage = requireEnv("AUTHENTIK_RECOVERY_EMAIL_STAGE")
+	}
 	cfg.DecisionSecret = requireEnv("SIGNUP_DECISION_SECRET")
 	return cfg
 }
+
+// uuidLike confere o formato do pk do flow do convite.
+var uuidLike = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // pushDispatcherFromEnv liga as notificações push do app Android quando
 // FCM_SERVICE_ACCOUNT_JSON tem a chave da conta de serviço do Firebase (o

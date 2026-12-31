@@ -547,9 +547,10 @@
     },
     "signup": {
       "check_unavailable": "não deu para conferir agora",
-      "decision_invalid": "decision deve ser approve ou reject",
+      "decision_invalid": "decision deve ser approve, reject, resend ou cancel",
       "email_approved": "já existe uma conta aprovada com este e-mail; confira o e-mail de definir senha ou entre no app",
       "email_invalid": "e-mail inválido",
+      "email_invited": "já enviamos um convite para este e-mail; confira a caixa de entrada (e o spam) para definir a senha",
       "email_pending": "já existe um pedido em análise com este e-mail",
       "full_name_length": "o nome precisa ter entre {{min}} e {{max}} caracteres",
       "hourly_limit": "muitos pedidos agora; tente de novo daqui a uma hora",
@@ -564,6 +565,7 @@
       "username_approved": "já existe uma conta aprovada com este nome de usuário; confira o e-mail de definir senha ou entre no app",
       "username_check_failed": "erro ao conferir o nome",
       "username_format": "o nome de usuário precisa ter de {{min}} a {{max}} caracteres: letras minúsculas sem acento, números, ponto, hífen ou sublinhado, começando por letra ou número",
+      "username_invited": "já existe um convite enviado para este nome de usuário",
       "username_pending": "já existe um pedido em análise com este nome de usuário",
       "username_reserved": "esse nome de usuário é reservado; escolha outro",
       "username_taken": "esse nome de usuário já está em uso; escolha outro"
